@@ -12,6 +12,7 @@ import androidx.annotation.VisibleForTesting
 import com.android.BioKey.R
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.bestEffort
 
 /**
  * Which detection engine protects locked apps.
@@ -52,7 +53,7 @@ object ProtectionEngine {
     fun hasUsageAccess(context: Context): Boolean {
         val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
         val op = AppOpsManager.OPSTR_GET_USAGE_STATS
-        val mode = if (Build.VERSION.SDK_INT >= 36) {
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             appOps.checkOpNoThrow(op, Process.myUid(), context.packageName)
         } else {
             @Suppress("DEPRECATION")
@@ -154,7 +155,7 @@ object ProtectionEngine {
             }
         }
         // Which engine runs decides who says "Protection paused" ([PauseNotice]).
-        runCatching { PauseNotice.update(context) }
+        bestEffort { PauseNotice.update(context) }
         return shouldRun && (FeatureLinks.engines.compatibilityRunning || FeatureLinks.engines.compatibilityStartPending)
     }
 }

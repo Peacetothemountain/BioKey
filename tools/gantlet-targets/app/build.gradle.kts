@@ -8,12 +8,12 @@ plugins {
  */
 android {
     namespace = "com.biokey.gantlet"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.biokey.gantlet"
         minSdk = 31
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         versionName = "1"
     }

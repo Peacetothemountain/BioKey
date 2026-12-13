@@ -1,8 +1,11 @@
 package com.android.BioKey
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
+import org.robolectric.Shadows.shadowOf
 import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.LockStateTracker.ARRIVAL_GRACE_MS
@@ -333,6 +336,14 @@ class SessionRulesTest {
     fun aPlaySheetInTheMiddleKeepsTheSession() {
         // With the real helper list: a purchase, review or update sheet hides the app it opened over.
         val play = "com.android.vending"
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = play
+            applicationInfo = ApplicationInfo().apply {
+                packageName = play
+                flags = ApplicationInfo.FLAG_SYSTEM
+            }
+        })
+        ForegroundRules.resetSystemLists()
         val real = SessionRules(object : SessionRules.Env {
             override fun isLocked(pkg: String) = pkg in locked
             override fun timeoutOf(pkg: String) = LockTimeoutMode.IMMEDIATE
@@ -375,5 +386,34 @@ class SessionRulesTest {
         advance(LEAVE_CONFIRM_MS + 50)
         screen(launcher, last = launcher)
         assertFalse(unlocked(bank))
+    }
+
+    @Test
+    fun anUnreadableLockedAppCollidingWithAnUnlockedAppNameOrSubActivityStillCovers() {
+        val collided = SessionRules(object : SessionRules.Env {
+            override fun isLocked(pkg: String) = pkg in locked
+            override fun timeoutOf(pkg: String) = LockTimeoutMode.IMMEDIATE
+            override fun isLauncher(pkg: String) = pkg == launcher
+            override fun isHopTarget(pkg: String) = pkg in hopTargets
+            override fun mayCover(pkg: String) =
+                pkg in locked && !LockStateTracker.isAppUnlocked(pkg, LockTimeoutMode.IMMEDIATE) &&
+                    !LockStateTracker.isRecentlyAbandoned(pkg)
+            // Ambiguous label across unlocked decoy + locked bank: appTitled returns null,
+            // while lockedTitled fails closed toward the locked app and its sub-activities.
+            override fun appTitled(title: String): String? = null
+            override fun lockedTitled(title: String): List<String> =
+                if (title.lowercase() in setOf("bank", "wire transfer")) listOf(bank) else emptyList()
+            override fun isTitleOf(pkg: String, title: String) =
+                pkg == bank && title.lowercase() in setOf("bank", "wire transfer")
+        })
+        val onCollision = collided.reconcile(
+            SessionRules.Screen(linkedSetOf(UNIDENTIFIED_APP), front = UNIDENTIFIED_APP, lastForeground = launcher, now = SystemClock.elapsedRealtime(), frontTitle = "Bank")
+        )
+        assertEquals(bank, onCollision.cover)
+
+        val onSubActivity = collided.reconcile(
+            SessionRules.Screen(linkedSetOf(UNIDENTIFIED_APP), front = UNIDENTIFIED_APP, lastForeground = launcher, now = SystemClock.elapsedRealtime(), frontTitle = "Wire Transfer")
+        )
+        assertEquals(bank, onSubActivity.cover)
     }
 }

@@ -25,19 +25,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.GppBad
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GppBad
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -70,9 +70,12 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
@@ -89,9 +92,11 @@ import com.android.BioKey.ui.format.attemptTime
 import com.android.BioKey.ui.format.recordRange
 import com.android.BioKey.ui.format.startsWithArgument
 import com.android.BioKey.ui.navigation.IntentNavigationHelper
-import com.android.BioKey.ui.security.ProtectDialogWindow
 import com.android.BioKey.ui.theme.Callout
+import com.android.BioKey.ui.theme.GroupGap
 import com.android.BioKey.ui.theme.GroupInset
+import com.android.BioKey.ui.theme.GroupRow
+import com.android.BioKey.ui.theme.KeyboardSafeDialog
 import com.android.BioKey.ui.theme.scaledWithText
 import kotlinx.coroutines.delay
 
@@ -111,6 +116,7 @@ import kotlinx.coroutines.delay
  * screen), whatever the text's length; still not at large text. The title and the line under it
  * use the full width, their lines made even only where one word would be left alone on the last.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ActionCard(
     icon: ImageVector,
@@ -141,6 +147,7 @@ internal fun ActionCard(
     // The icon grows with the text beside it (up to 1.5×).
     val iconSize = (if (compact) CARD_ICON_SIZE_COMPACT else CARD_ICON_SIZE).scaledWithText()
     val vertical = if (compact) 12.dp else 16.dp
+    val actionColors = remember(colors, urgent) { if (urgent) colors.copy(primary = colors.onErrorContainer) else colors }
     Surface(
         shape = RoundedCornerShape(28.dp),
         color = container,
@@ -161,7 +168,7 @@ internal fun ActionCard(
                     // Urgent ones are announced as they appear, not only when reached.
                     NoLoneWordText(
                         title,
-                        style = if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                        style = if (compact) MaterialTheme.typography.titleSmallEmphasized else MaterialTheme.typography.titleMediumEmphasized,
                         modifier = Modifier.semantics {
                             heading()
                             if (urgent) liveRegion = LiveRegionMode.Polite
@@ -173,7 +180,7 @@ internal fun ActionCard(
                 }
                 if (sideBySide) {
                     CompositionLocalProvider(LocalContentColor provides content) {
-                        MaterialTheme(colorScheme = if (urgent) colors.copy(primary = colors.onErrorContainer) else colors) {
+                        MaterialTheme(colorScheme = actionColors) {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically, content = actions)
                         }
                     }
@@ -182,7 +189,7 @@ internal fun ActionCard(
             if (!sideBySide) {
                 CompositionLocalProvider(LocalContentColor provides content) {
                     // On an urgent card, a text button is in the card's own colour.
-                    MaterialTheme(colorScheme = if (urgent) colors.copy(primary = colors.onErrorContainer) else colors) {
+                    MaterialTheme(colorScheme = actionColors) {
                     // Wrapping, so two buttons at large text go on two lines instead of squeezing.
                     FlowRow(
                         Modifier.fillMaxWidth().padding(start = iconSize + CARD_ICON_GAP, top = 4.dp),
@@ -198,6 +205,7 @@ internal fun ActionCard(
 }
 
 /** Asked once: failed unlock alerts keep a record, so they start only when the owner says so. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun AttemptsIntroCard(onNotNow: () -> Unit, onTurnOn: () -> Unit, modifier: Modifier = Modifier) {
     ActionCard(
@@ -207,17 +215,18 @@ internal fun AttemptsIntroCard(onNotNow: () -> Unit, onTurnOn: () -> Unit, modif
         modifier = modifier
     ) {
         val notNowDescription = stringResource(R.string.card_attempts_intro_not_now_description)
-        TextButton(onClick = onNotNow, modifier = Modifier.semantics { contentDescription = notNowDescription }) {
+        TextButton(onClick = onNotNow, shapes = ButtonDefaults.shapes(), modifier = Modifier.semantics { contentDescription = notNowDescription }) {
             Text(stringResource(R.string.common_not_now))
         }
         val turnOnDescription = stringResource(R.string.card_attempts_intro_turn_on_description)
-        FilledTonalButton(onClick = onTurnOn, modifier = Modifier.semantics { contentDescription = turnOnDescription }) {
+        FilledTonalButton(onClick = onTurnOn, shapes = ButtonDefaults.shapes(), modifier = Modifier.semantics { contentDescription = turnOnDescription }) {
             Text(stringResource(R.string.common_turn_on))
         }
     }
 }
 
 /** Failed unlocks and times app locking was off, newest first in one line; Review opens the rest. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun SecurityActivityCard(
     attempts: List<UnlockAttempts.Attempt>,
@@ -243,7 +252,7 @@ internal fun SecurityActivityCard(
             attempts.isEmpty() && gaps.all { it.isOff } -> pluralStringResource(R.plurals.card_gaps_off_title, gaps.size, gaps.size)
             else -> stringResource(R.string.activity_title)
         },
-        subtitle = if (gapIsNewest) gapLine(context, newestGap!!) else newestAttempt?.let {
+        subtitle = if (gapIsNewest) gapLine(context, newestGap) else newestAttempt?.let {
             stringResource(R.string.card_attempt_line, labelOf(it), attemptTime(context, it.at), UnlockAttempts.describe(context, it))
         }.orEmpty(),
         urgent = urgent,
@@ -259,7 +268,7 @@ internal fun SecurityActivityCard(
         if (urgent) {
             UrgentButton(review, onReview, Modifier.semantics { contentDescription = reviewDescription })
         } else {
-            TextButton(onClick = onReview, modifier = Modifier.semantics { contentDescription = reviewDescription }) { Text(review) }
+            TextButton(onClick = onReview, shapes = ButtonDefaults.shapes(), modifier = Modifier.semantics { contentDescription = reviewDescription }) { Text(review) }
         }
     }
 }
@@ -267,9 +276,43 @@ internal fun SecurityActivityCard(
 /** Lines of even length: used only where the full width would leave one word alone on the last. */
 private val EvenLines = LineBreak(LineBreak.Strategy.Balanced, LineBreak.Strictness.Normal, LineBreak.WordBreak.Default)
 
+private data class ResolvedCardText(val text: String, val even: Boolean)
+
+/**
+ * Resolves balanced line breaks and dangling middot breaks synchronously before the first frame so
+ * cards never flash or leave a trailing `"·"` at a wrapped line end.
+ */
+private fun resolveCardText(
+    text: String,
+    style: TextStyle,
+    maxWidth: Int,
+    measurer: TextMeasurer
+): ResolvedCardText {
+    if (maxWidth <= 0 || text.isEmpty()) return ResolvedCardText(text, even = false)
+    val constraints = Constraints(maxWidth = maxWidth)
+    var current = text
+    var even = false
+    repeat(4) {
+        val activeStyle = if (even) style.copy(lineBreak = EvenLines) else style
+        val layout = measurer.measure(text = current, style = activeStyle, constraints = constraints)
+        val cleaned = dropTrailingDotBreak(current, layout)
+        if (cleaned != null) {
+            current = cleaned
+            return@repeat
+        }
+        if (!even && endsWithLoneWord(current, layout)) {
+            even = true
+            return@repeat
+        }
+        return ResolvedCardText(current, even)
+    }
+    return ResolvedCardText(current, even)
+}
+
 /**
  * Text that uses the card's full width, as its neighbours do, unless that leaves a single word
- * alone on its last line: then (and only then) its lines are made even.
+ * alone on its last line (made even) or a dangling middot at a line break (moved cleanly onto a
+ * new line without the trailing dot).
  */
 @Composable
 private fun NoLoneWordText(
@@ -278,17 +321,39 @@ private fun NoLoneWordText(
     modifier: Modifier = Modifier,
     color: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.Unspecified
 ) {
-    // Per width: a wider card (a turn, a fold) may not leave the word alone.
+    val measurer = rememberTextMeasurer()
+    // Per width: a wider card (a turn, a fold) may not leave the word or middot alone.
     BoxWithConstraints {
-        var even by remember(text, constraints.maxWidth) { mutableStateOf(false) }
+        val resolved = remember(text, style, constraints.maxWidth, measurer) {
+            resolveCardText(text, style, constraints.maxWidth, measurer)
+        }
         Text(
-            text,
-            style = if (even) style.copy(lineBreak = EvenLines) else style,
+            resolved.text,
+            style = if (resolved.even) style.copy(lineBreak = EvenLines) else style,
             color = color,
-            modifier = modifier,
-            onTextLayout = { layout -> if (!even && endsWithLoneWord(text, layout)) even = true }
+            modifier = modifier
         )
     }
+}
+
+/** If any wrapped line ends in a dangling middot (`" · "`), break cleanly before it instead. */
+private fun dropTrailingDotBreak(text: String, layout: TextLayoutResult): String? {
+    if (layout.lineCount < 2) return null
+    for (line in 0 until layout.lineCount - 1) {
+        val start = layout.getLineStart(line)
+        val end = layout.getLineEnd(line, visibleEnd = true).coerceAtMost(text.length)
+        if (end <= start) continue
+        val slice = text.substring(start, end)
+        val trimmed = slice.trimEnd { it.isWhitespace() || it == '\u00A0' }
+        if (trimmed.endsWith("·")) {
+            val dotAt = start + trimmed.length - 1
+            val sepStart = if (dotAt > start && (text[dotAt - 1] == '\u00A0' || text[dotAt - 1] == ' ')) dotAt - 1 else dotAt
+            var sepEnd = dotAt + 1
+            while (sepEnd < text.length && (text[sepEnd] == ' ' || text[sepEnd] == '\u00A0')) sepEnd++
+            return text.substring(0, sepStart) + "\n" + text.substring(sepEnd)
+        }
+    }
+    return null
 }
 
 /** Whether [layout] of [text] runs to more than one line, the last of them a single word. */
@@ -299,16 +364,17 @@ internal fun endsWithLoneWord(text: String, layout: TextLayoutResult): Boolean {
 }
 
 /** Security activity's icon, on its card and its dialog: a record of what happened. */
-internal val SecurityActivityIcon get() = Icons.Default.History
+internal val SecurityActivityIcon get() = Icons.Rounded.History
 
 /** Failed unlock alerts' icon, on home's offer and in Settings: a check that failed. */
-internal val FailedAlertsIcon get() = Icons.Default.GppBad
+internal val FailedAlertsIcon get() = Icons.Rounded.GppBad
 
 /** Security activity worth the error colours: protection off or weakened, or misses nobody followed. */
 internal fun securityActivityUrgent(attempts: List<UnlockAttempts.Attempt>, gaps: List<ProtectionGaps.Gap>, seen: Long = 0L) =
     gaps.any { it.seq > seen } || attempts.any { it.unanswered && it.seq > seen }
 
 /** The locked apps unlocked right now: one with its countdown and Lock, several with See apps and Re-lock now. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun UnlockedNowCard(
     apps: List<AppItem>,
@@ -321,7 +387,7 @@ internal fun UnlockedNowCard(
     val first = apps.first()
     val single = apps.size == 1
     ActionCard(
-        icon = Icons.Default.LockOpen,
+        icon = Icons.Rounded.LockOpen,
         title = if (single) stringResource(R.string.card_app_unlocked, first.label)
             else pluralStringResource(R.plurals.card_apps_unlocked, apps.size, apps.size),
         subtitle = if (single) rememberSessionPhrase(first.packageName, timeoutOf(first.packageName)) else apps.joinToString(", ") { it.label },
@@ -332,11 +398,12 @@ internal fun UnlockedNowCard(
             val lockDescription = stringResource(R.string.home_lock_app_description, first.label)
             FilledTonalButton(
                 onClick = { onLock(first) },
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.semantics { contentDescription = lockDescription }
             ) { Text(stringResource(R.string.new_app_lock)) }
         } else {
-            TextButton(onClick = onChoose) { Text(stringResource(R.string.card_see_apps)) }
-            FilledTonalButton(onClick = onLockAll) { Text(stringResource(R.string.lock_all_tile_label)) }
+            TextButton(onClick = onChoose, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.card_see_apps)) }
+            FilledTonalButton(onClick = onLockAll, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.lock_all_tile_label)) }
         }
     }
 }
@@ -420,7 +487,7 @@ internal fun groupRepeats(records: List<ProtectionGaps.Gap>): List<RecordRun> {
         val last = runs.lastOrNull()
         val repeat = last != null && !record.isOff && record.kind != ProtectionGaps.Kind.SHIELD_ACCESS_REVOKED &&
             record.kind == last.newest.kind && record.detail == last.newest.detail
-        if (repeat) runs[runs.lastIndex] = last!!.copy(count = last.count + 1, oldestAt = record.to)
+        if (repeat) runs[runs.lastIndex] = last.copy(count = last.count + 1, oldestAt = record.to)
         else runs += RecordRun(record)
     }
     return runs
@@ -548,7 +615,12 @@ internal fun sessionPhrase(res: Resources, mode: LockTimeoutMode, remainingMs: L
 @Composable
 internal fun rememberSessionPhrase(pkg: String, mode: LockTimeoutMode): String {
     val res = LocalResources.current
-    var phrase by remember(pkg, mode, res) { mutableStateOf(sessionPhrase(res, mode, null)) }
+    if (mode == LockTimeoutMode.ON_SCREEN_OFF) {
+        return remember(res) { sessionPhrase(res, mode, null) }
+    }
+    var phrase by remember(pkg, mode, res) {
+        mutableStateOf(sessionPhrase(res, mode, LockStateTracker.awayRemainingMs(pkg, mode)))
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(pkg, mode, lifecycle, res) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -564,6 +636,7 @@ internal fun rememberSessionPhrase(pkg: String, mode: LockTimeoutMode): String {
 }
 
 /** The unlocked apps, each with its countdown and its own Lock, and Re-lock now. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun UnlockedAppsDialog(
     apps: List<AppItem>,
@@ -572,40 +645,41 @@ internal fun UnlockedAppsDialog(
     onLockAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
+    KeyboardSafeDialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Default.LockOpen, contentDescription = null) },
+        icon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
         title = { PassphraseDialogTitle(stringResource(R.string.home_unlocked_now)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                ProtectDialogWindow()
-                apps.forEach { app ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        AppIcon(app)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(app.label, style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                rememberSessionPhrase(app.packageName, timeoutOf(app.packageName)),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        val lockDescription = stringResource(R.string.home_lock_app_description, app.label)
-                        TextButton(
-                            onClick = { onLock(app) },
-                            modifier = Modifier.semantics { contentDescription = lockDescription }
-                        ) { Text(stringResource(R.string.new_app_lock)) }
-                    }
+        confirmButton = {
+            Button(onClick = onLockAll, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.lock_all_tile_label)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_close)) }
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(GroupGap)) {
+            apps.forEachIndexed { i, app ->
+                val lockDescription = stringResource(R.string.home_lock_app_description, app.label)
+                GroupRow(
+                    index = i,
+                    count = apps.size,
+                    title = app.label,
+                    subtitle = rememberSessionPhrase(app.packageName, timeoutOf(app.packageName)),
+                    leading = { AppIcon(app) }
+                ) {
+                    FilledTonalButton(
+                        onClick = { onLock(app) },
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.semantics { contentDescription = lockDescription }
+                    ) { Text(stringResource(R.string.new_app_lock)) }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = onLockAll) { Text(stringResource(R.string.lock_all_tile_label)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) } }
-    )
+        }
+    }
 }
 
 /** Every failed unlock and time app locking was off, newest first, and the way to clear them. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun SecurityActivityDialog(
     attempts: List<UnlockAttempts.Attempt>,
@@ -625,21 +699,28 @@ internal fun SecurityActivityDialog(
     val context = LocalContext.current
     val note = MaterialTheme.colorScheme.onSurfaceVariant
     val anyNew = securityActivityUrgent(attempts, gaps, UnlockAttempts.seen.collectAsStateWithLifecycle().value)
-    // Read in home's window, not the dialog's (which is only as big as the dialog).
-    val short = shortWindow()
-    val changes = gaps.filterNot { it.isOff }
-    val offs = gaps.filter { it.isOff }
-    // What to do about them: look over the faces, fingerprints and screen lock. Under the records it's about.
-    val checkAfterChanges = changes.any { it.kind.holds || (it.kind == ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK && changeNotes(it).isNotEmpty()) }
-    val checkAfterOffs = !checkAfterChanges && offs.any { it.kind.holds }
+    val prepared = remember(gaps) {
+        val changes = gaps.filterNot { it.isOff }
+        val offs = gaps.filter { it.isOff }
+        val checkAfterChanges = changes.any { it.kind.holds || (it.kind == ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK && changeNotes(it).isNotEmpty()) }
+        val checkAfterOffs = !checkAfterChanges && offs.any { it.kind.holds }
+        val byGroup = changes.groupBy(::changeGroup).mapValues { (_, list) -> groupRepeats(list) }
+        val changeNoteLines = if (changes.isNotEmpty()) changeSectionNoteLines(changes) else emptyList()
+        val offRuns = if (offs.isNotEmpty()) groupRepeats(offs) else emptyList()
+        val switchedOff = offs.any { it.kind == ProtectionGaps.Kind.SWITCHED_OFF || it.kind == ProtectionGaps.Kind.FORCE_STOPPED }
+        val offNoteLines = if (offs.isNotEmpty()) offs.flatMap(::offNotes) + listOfNotNull(NoteLine(R.string.card_gaps_note, false).takeIf { switchedOff }) else emptyList()
+        PreparedActivity(changes, offs, checkAfterChanges, checkAfterOffs, byGroup, changeNoteLines, offRuns, offNoteLines)
+    }
+    val changes = prepared.changes
+    val offs = prepared.offs
+    val checkAfterChanges = prepared.checkAfterChanges
+    val checkAfterOffs = prepared.checkAfterOffs
     // Offered unless only what can't be cleared is left, or while a hold is on: whoever made the
     // change could otherwise clear what happened around it.
     val clearOffered = heldUntil == null && (attempts.isNotEmpty() || gaps.any { !it.kind.holds })
-    AlertDialog(
+    val canMarkReviewed = onMarkReviewed != null && heldUntil == null
+    KeyboardSafeDialog(
         onDismissRequest = onDismiss,
-        // In a short window (landscape, half a split screen), the records get all the height there is.
-        modifier = if (short) Modifier.padding(horizontal = 24.dp, vertical = 8.dp).widthIn(max = 560.dp) else Modifier,
-        properties = DialogProperties(usePlatformDefaultWidth = !short),
         icon = {
             // The card's icon; new records show in the colour, as on the card.
             Icon(
@@ -648,101 +729,91 @@ internal fun SecurityActivityDialog(
             )
         },
         title = { PassphraseDialogTitle(stringResource(R.string.activity_title)) },
-        text = {
-            Column {
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                    ProtectDialogWindow()
-                    // At most one note before the records: why they stay new.
-                    if (heldUntil != null) {
-                        // The hold in one plain sentence: what, until when and why. What waits is
-                        // under the records, folded away until asked for.
-                        Callout(
-                            stringResource(
-                                if (heldByReset) R.string.activity_held_reset else R.string.activity_held_cause,
-                                attemptTime(context, heldUntil)
-                            ),
-                            warning = true,
-                            modifier = Modifier.padding(bottom = 16.dp)
-                        )
-                    } else if (openedWithScreenLock) {
-                        Callout(stringResource(R.string.card_activity_screen_lock_note), warning = false, modifier = Modifier.padding(bottom = 16.dp))
-                    }
-                    if (changes.isNotEmpty()) {
-                        SectionLabel(stringResource(R.string.card_activity_changes))
-                        // Each group's words said once, over its records, not on every line.
-                        val byGroup = changes.groupBy(::changeGroup)
-                        byGroup[null]?.let { RecordRuns(groupRepeats(it)) }
-                        ChangeGroup.entries.forEach { group ->
-                            byGroup[group]?.let {
-                                SubLabel(stringResource(group.heading))
-                                RecordRuns(groupRepeats(it), grouped = true)
-                            }
-                        }
-                        SectionNotes(changeSectionNoteLines(changes))
-                        if (checkAfterChanges) CheckSecurityButton()
-                        Spacer(Modifier.height(20.dp))
-                    }
-                    if (offs.isNotEmpty()) {
-                        SectionLabel(stringResource(R.string.gaps_title))
-                        RecordRuns(groupRepeats(offs))
-                        // What switches it off: for those, not for a reset or a missing screen lock (which say so themselves).
-                        val switchedOff = offs.any { it.kind == ProtectionGaps.Kind.SWITCHED_OFF || it.kind == ProtectionGaps.Kind.FORCE_STOPPED }
-                        SectionNotes(offs.flatMap(::offNotes) + listOfNotNull(NoteLine(R.string.card_gaps_note, false).takeIf { switchedOff }))
-                        if (checkAfterOffs) CheckSecurityButton()
-                        Spacer(Modifier.height(20.dp))
-                    }
-                    if (attempts.isNotEmpty()) {
-                        SectionLabel(stringResource(R.string.card_failed_unlocks))
-                        RecordList {
-                            attempts.forEach { attempt ->
-                                Column(Modifier.semantics(mergeDescendants = true) { }) {
-                                    Text(labelOf(attempt), style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        stringResource(R.string.card_attempt_detail, attemptTime(context, attempt.at), UnlockAttempts.describe(context, attempt)),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = note
-                                    )
-                                }
-                            }
-                        }
-                        SectionNotes(listOf(NoteLine(R.string.card_attempts_note, false)))
-                    }
-                    if (heldUntil != null) HeldList(Modifier.padding(top = 12.dp))
-                    // What stays, at the end of the records: it scrolls with them, leaving them the room.
-                    if (gaps.any { it.kind.holds }) {
-                        Text(
-                            stringResource(R.string.activity_kept_note),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = note,
-                            modifier = Modifier.padding(top = 16.dp)
-                        )
-                    }
-                }
-            }
-        },
         confirmButton = {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) }
-                // What this visit is for, when it's opened with the screen lock.
-                if (onMarkReviewed != null && heldUntil == null) Button(onClick = onMarkReviewed) { Text(stringResource(R.string.card_mark_reviewed)) }
+            if (canMarkReviewed) {
+                Button(onClick = onMarkReviewed, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.card_mark_reviewed)) }
+            } else {
+                TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_close)) }
             }
         },
-        // Destructive: in the error colour (dimmed like any other when disabled), and behind a face
-        // or fingerprint (and Undo).
-        dismissButton = if (clearOffered) {
-            {
-                TextButton(onClick = onClear, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                    Text(stringResource(R.string.card_clear))
+        dismissButton = if (canMarkReviewed) {
+            { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_close)) } }
+        } else null,
+        // Destructive: in the error colour at the start of the buttons, behind a face or fingerprint (and Undo).
+        startButton = if (clearOffered) {
+            { DestructiveTextButton(stringResource(R.string.card_clear), onClick = onClear) }
+        } else null
+    ) {
+        // At most one note before the records: why they stay new.
+        if (heldUntil != null) {
+            // The hold in one plain sentence: what, until when and why. What waits is
+            // under the records, folded away until asked for.
+            Callout(
+                stringResource(
+                    if (heldByReset) R.string.activity_held_reset else R.string.activity_held_cause,
+                    attemptTime(context, heldUntil)
+                ),
+                warning = true,
+                modifier = Modifier.padding(bottom = 16.dp)
+            )
+        } else if (openedWithScreenLock) {
+            Callout(stringResource(R.string.card_activity_screen_lock_note), warning = false, modifier = Modifier.padding(bottom = 16.dp))
+        }
+        if (changes.isNotEmpty()) {
+            SectionLabel(stringResource(R.string.card_activity_changes))
+            // Each group's words said once, over its records, not on every line.
+            prepared.byGroup[null]?.let { RecordRuns(it) }
+            ChangeGroup.entries.forEach { group ->
+                prepared.byGroup[group]?.let {
+                    SubLabel(stringResource(group.heading))
+                    RecordRuns(it, grouped = true)
                 }
             }
-        } else null
-    )
+            SectionNotes(prepared.changeNoteLines)
+            if (checkAfterChanges) CheckSecurityButton()
+            Spacer(Modifier.height(20.dp))
+        }
+        if (offs.isNotEmpty()) {
+            SectionLabel(stringResource(R.string.gaps_title))
+            RecordRuns(prepared.offRuns)
+            SectionNotes(prepared.offNoteLines)
+            if (checkAfterOffs) CheckSecurityButton()
+            Spacer(Modifier.height(20.dp))
+        }
+        if (attempts.isNotEmpty()) {
+            SectionLabel(stringResource(R.string.card_failed_unlocks))
+            RecordList {
+                attempts.forEach { attempt ->
+                    Column(Modifier.semantics(mergeDescendants = true) { }) {
+                        Text(labelOf(attempt), style = MaterialTheme.typography.titleSmallEmphasized)
+                        Text(
+                            stringResource(R.string.card_attempt_detail, attemptTime(context, attempt.at), UnlockAttempts.describe(context, attempt)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = note
+                        )
+                    }
+                }
+            }
+            SectionNotes(listOf(NoteLine(R.string.card_attempts_note, false)))
+        }
+        if (heldUntil != null) HeldList(Modifier.padding(top = 12.dp))
+        // What stays, at the end of the records: it scrolls with them, leaving them the room.
+        if (gaps.any { it.kind.holds }) {
+            Text(
+                stringResource(R.string.activity_kept_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = note,
+                modifier = Modifier.padding(top = 16.dp)
+            )
+        }
+    }
 }
 
 /**
  * What waits while a hold is on, folded under one line ("What waits until then") that opens it:
  * all of it there for the owner who wants it, out of the way of the records for the one who doesn't.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HeldList(modifier: Modifier = Modifier) {
     var open by rememberSaveable { mutableStateOf(false) }
@@ -759,9 +830,9 @@ private fun HeldList(modifier: Modifier = Modifier) {
                 .semantics(mergeDescendants = true) { stateDescription = state }
                 .padding(vertical = 4.dp)
         ) {
-            Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+            Text(title, style = MaterialTheme.typography.labelLargeEmphasized, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
             Icon(
-                if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(24.dp.scaledWithText())
@@ -776,7 +847,7 @@ private fun HeldList(modifier: Modifier = Modifier) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     stringArrayResource(R.array.activity_held_refused).forEach { item ->
                         Row {
-                            Text("•", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 8.dp))
+                            Text("•", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 8.dp).clearAndSetSemantics { })
                             Text(item, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
@@ -837,24 +908,28 @@ private fun SectionNotes(notes: List<NoteLine>) {
 }
 
 /** Android's security page, where faces, fingerprints and the screen lock are: the full width, under the records it's for. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun CheckSecurityButton() {
     val context = LocalContext.current
     FilledTonalButton(
         onClick = { IntentNavigationHelper.openSecuritySettings(context) },
+        shapes = ButtonDefaults.shapes(),
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 48.dp)
     ) {
-        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(18.dp.scaledWithText()))
+        Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp.scaledWithText()))
         Spacer(Modifier.width(8.dp))
         Text(stringResource(R.string.activity_open_security_settings), textAlign = TextAlign.Center)
     }
 }
 
 /** The one thing to do on an urgent card: a filled button in the error colours. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun UrgentButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Button(
         onClick = onClick,
+        shapes = ButtonDefaults.shapes(),
         modifier = modifier,
         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError)
     ) { Text(text, textAlign = TextAlign.Center) }
@@ -877,11 +952,12 @@ private fun SubLabel(text: String) {
     )
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SectionLabel(text: String) {
     Text(
         text,
-        style = MaterialTheme.typography.labelLarge,
+        style = MaterialTheme.typography.labelLargeEmphasized,
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.semantics { heading() }
     )
@@ -913,5 +989,17 @@ private const val LARGE_TEXT = 1.3f
  * decided from the text itself, not from a layout pass, so a card or row never flips back and
  * forth between the two arrangements. Home's cards and Settings' action rows share it.
  */
+/** Precomputed sections and notes for [SecurityActivityDialog], rebuilt only when [gaps] changes. */
+private class PreparedActivity(
+    val changes: List<ProtectionGaps.Gap>,
+    val offs: List<ProtectionGaps.Gap>,
+    val checkAfterChanges: Boolean,
+    val checkAfterOffs: Boolean,
+    val byGroup: Map<ChangeGroup?, List<RecordRun>>,
+    val changeNoteLines: List<NoteLine>,
+    val offRuns: List<RecordRun>,
+    val offNoteLines: List<NoteLine>
+)
+
 internal fun actionsFitBeside(title: String, subtitle: String, fontScale: Float): Boolean =
     fontScale < LARGE_TEXT && title.length <= INLINE_TITLE_MAX && subtitle.length <= INLINE_SUBTITLE_MAX

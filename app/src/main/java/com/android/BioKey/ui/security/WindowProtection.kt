@@ -24,6 +24,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import com.android.BioKey.BuildConfig
 import com.android.BioKey.core.security.LockStateTracker
 import java.io.File
+import com.android.BioKey.core.bestEffort
 
 /**
  * Window protection and anti-tapjacking utilities.
@@ -183,7 +184,7 @@ fun ProtectDialogWindow() {
         val window = (view.parent as? DialogWindowProvider)?.window
         window?.let {
             it.addFlags(WindowProtection.secureFlag(view.context))
-            runCatching { it.setHideOverlayWindows(true) }
+            bestEffort { it.setHideOverlayWindows(true) }
             it.decorView.filterTouchesWhenObscured = true
             it.decorView.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
             WindowProtection.hideFromNonToolAccessibilityServices(it.decorView)

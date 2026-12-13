@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.android.BioKey.BuildConfig
 import java.io.File
 import java.util.concurrent.Executors
+import com.android.BioKey.core.bestEffort
 
 /**
  * Debug builds only: everything the protection engines were told, and what they did, in order,
@@ -103,7 +104,7 @@ object EngineTrace {
      */
     fun event(e: AccessibilityEvent) {
         if (!enabled) return
-        val display = if (android.os.Build.VERSION.SDK_INT >= 33) e.displayId else -1
+        val display = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) e.displayId else -1
         val description = e.contentDescription?.toString() ?: NONE
         val texts = e.text.map { it?.toString().orEmpty() }
         record("a.ev", e.eventType, e.packageName, e.className, e.windowId, display, e.windowChanges, e.contentChangeTypes, description, *texts.toTypedArray())
@@ -193,7 +194,7 @@ object EngineTrace {
             flushed = appended
             text to afresh
         }
-        runCatching { if (afresh) f.writeText(text) else f.appendText(text) }
+        bestEffort { if (afresh) f.writeText(text) else f.appendText(text) }
     }
 
     /** Tabs, line breaks, commas, [NONE] and the escape itself, as `%XX`, so fields and lists stay apart. */

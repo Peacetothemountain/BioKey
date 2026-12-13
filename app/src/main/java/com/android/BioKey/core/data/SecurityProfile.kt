@@ -30,6 +30,8 @@ data class SecurityProfile(
         const val PRESET_SOCIAL = "profile_social"
         const val PRESET_WORK = "profile_work"
 
+        val PRESET_IDS = setOf(PRESET_PERSONAL, PRESET_FINANCE, PRESET_SOCIAL, PRESET_WORK)
+
         val DEFAULTS = listOf(
             SecurityProfile(PRESET_PERSONAL, "Personal", "shield"),
             SecurityProfile(PRESET_FINANCE, "Finance", "finance"),

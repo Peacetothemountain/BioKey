@@ -17,6 +17,7 @@ import androidx.annotation.VisibleForTesting
 import androidx.core.view.isVisible
 import com.android.BioKey.R
 import com.android.BioKey.ui.security.WindowProtection
+import com.android.BioKey.core.bestEffort
 
 /**
  * Opaque, screenshot-proof patches over single windows of locked apps, for where the full-screen
@@ -228,7 +229,7 @@ internal class WindowMask(
 
     private fun remove(windowId: Int) {
         val patch = patches.remove(windowId) ?: return
-        runCatching { if (patch.added) patch.windowManager.removeViewImmediate(patch.view) }
+        bestEffort { if (patch.added) patch.windowManager.removeViewImmediate(patch.view) }
     }
 
     private fun buildView(context: Context): View = object : FrameLayout(context) {

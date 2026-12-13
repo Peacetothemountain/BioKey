@@ -24,6 +24,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import com.android.BioKey.core.bestEffort
 
 /**
  * The owner's own passphrase: an optional second way into locked apps and BioKey when "Face or
@@ -102,11 +103,21 @@ object OwnerPassphrase {
     @VisibleForTesting
     internal var pepper: (bytes: ByteArray, createIfMissing: Boolean) -> ByteArray = ::keystorePepper
 
-    /** The hooks above as they are outside tests ([restoreHooksForTests]): taken as BioKey starts, so they are said once. */
     /** Deletes the Keystore pepper key, when the passphrase it belonged to is removed; tests set their own. */
     @VisibleForTesting
     internal var forgetPepper: () -> Unit = ::deleteKeystorePepper
 
+    /**
+     * Writes a change of passphrase into security activity: it is a way into every locked app, so
+     * one set, replaced or removed is shown to the owner like any other change of protection.
+     * Replaced in tests.
+     */
+    @VisibleForTesting
+    internal var record: (Context, ProtectionGaps.Change) -> Unit = { context, change ->
+        ProtectionGaps.recordEvent(context.applicationContext, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, change.encode())
+    }
+
+    /** The hooks above as they are outside tests ([restoreHooksForTests]): declared after all hook vars so `<clinit>` never captures null. */
     private val realHooks: () -> Unit = run {
         val rounds = rounds
         val elapsed = elapsed
@@ -196,7 +207,7 @@ object OwnerPassphrase {
             if (!saved) return false
             isSetState.value = true
             DiagnosticLog.log(if (replaces) "Passphrase changed" else "Passphrase set")
-            runCatching { record(context, if (replaces) ProtectionGaps.Change.PASSPHRASE_CHANGED else ProtectionGaps.Change.PASSPHRASE_SET) }
+            bestEffort { record(context, if (replaces) ProtectionGaps.Change.PASSPHRASE_CHANGED else ProtectionGaps.Change.PASSPHRASE_SET) }
             return true
         } finally {
             salt.fill(0)
@@ -216,21 +227,11 @@ object OwnerPassphrase {
         // Its key goes with it, so nothing of a removed passphrase is left on the phone. A Keystore
         // that fails here leaves a key that signs nothing anyone keeps; the next passphrase's
         // check value is made with whichever key is there then.
-        runCatching { forgetPepper() }
+        bestEffort { forgetPepper() }
         if (wasSet) {
             DiagnosticLog.log("Passphrase removed")
-            runCatching { record(context, ProtectionGaps.Change.PASSPHRASE_REMOVED) }
+            bestEffort { record(context, ProtectionGaps.Change.PASSPHRASE_REMOVED) }
         }
-    }
-
-    /**
-     * Writes a change of passphrase into security activity: it is a way into every locked app, so
-     * one set, replaced or removed is shown to the owner like any other change of protection.
-     * Replaced in tests.
-     */
-    @VisibleForTesting
-    internal var record: (Context, ProtectionGaps.Change) -> Unit = { context, change ->
-        ProtectionGaps.recordEvent(context.applicationContext, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, change.encode())
     }
 
     /**
@@ -316,11 +317,31 @@ object OwnerPassphrase {
         }
     }
 
-    /** How long until the next try is allowed, in milliseconds; zero when one is allowed now. Cheap. */
-    fun waitRemainingMs(context: Context): Long = synchronized(lock) {
+    /**
+     * How long until the next try is allowed, in milliseconds; zero when one is allowed now.
+     * Lock-free on the fast path so the main thread never stalls behind PBKDF2 in [verify], and
+     * never performs synchronous flash fsyncs on the main thread.
+     */
+    fun waitRemainingMs(context: Context): Long {
         val p = load(context) ?: return 0L
         if (!p.contains(KEY_VERIFIER)) return 0L
-        return activeWaitMs(context.applicationContext, p)
+        val duration = p.getLong(KEY_WAIT_DURATION, 0L).coerceAtMost(LONGEST_WAIT_MS)
+        if (duration <= 0L) return 0L
+        val app = context.applicationContext
+        val nowElapsed = elapsed()
+        val nowBoot = bootCount(app)
+        val startElapsed = p.getLong(KEY_WAIT_START_ELAPSED, 0L)
+        val startBoot = p.getInt(KEY_WAIT_BOOT, -1)
+        if (nowBoot != startBoot || nowElapsed < startElapsed) {
+            // Re-anchor asynchronously off the main thread so the countdown and the next verify() agree.
+            p.edit {
+                putLong(KEY_WAIT_START_ELAPSED, nowElapsed)
+                putInt(KEY_WAIT_BOOT, nowBoot)
+            }
+            return duration
+        }
+        val remaining = duration - (nowElapsed - startElapsed)
+        return if (remaining > 0L) remaining else 0L
     }
 
     /**
@@ -409,7 +430,7 @@ object OwnerPassphrase {
                 derived = secret.encoded ?: throw IllegalStateException("Key has no bytes")
                 return pepper(derived, createKey)
             } finally {
-                runCatching { secret.destroy() }
+                bestEffort { secret.destroy() }
             }
         } finally {
             derived?.fill(0)

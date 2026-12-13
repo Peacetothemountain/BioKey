@@ -297,6 +297,7 @@ def set_up(emu):
     accessibility(emu, True)
     emu.sh(f"am start -n {pkg}/com.android.BioKey.feature.main.MainActivity")
     time.sleep(4)
+    emu.tap_text(r"confirm and finish", wait=2.5)
     emu.finger()  # "Confirm it's you" finishes setup.
     time.sleep(3)
 
@@ -312,7 +313,7 @@ def set_up(emu):
         nodes = emu.nodes()
         if emu.find(r"search apps", nodes) is not None:
             break
-        if emu.find(r"verify it's you|touch the fingerprint sensor", nodes) is not None:
+        if emu.find(r"(confirm|verify) it.s you|touch the fingerprint sensor|unlock biokey", nodes) is not None:
             emu.finger()
         elif emu.tap_text(r"unlock", wait=2.5):
             emu.finger()
@@ -324,7 +325,8 @@ def set_up(emu):
     time.sleep(1)
     emu.sh("input text Gantlet")
     time.sleep(1)
-    emu.sh("input keyevent KEYCODE_BACK")  # The keyboard goes; taps reach the list.
+    if "mInputShown=true" in emu.sh("dumpsys input_method", check=False):
+        emu.sh("input keyevent KEYCODE_BACK")  # The keyboard goes; taps reach the list.
     time.sleep(1.5)
     # Which targets are locked is read from BioKey's own settings (the debug build lets run-as read
     # them): a switch's state doesn't always reach uiautomator (Android 17 reports BioKey's as not

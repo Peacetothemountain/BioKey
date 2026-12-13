@@ -80,6 +80,13 @@ class SystemAppLockTest {
         UnlockAttempts.setEnabled(context, false)
         install(x, "Notes")
         install(other, "Diary")
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = systemUi
+            applicationInfo = ApplicationInfo().apply {
+                packageName = systemUi
+                flags = ApplicationInfo.FLAG_SYSTEM
+            }
+        })
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         vault.setAppLock(x, true)
@@ -585,5 +592,79 @@ class SystemAppLockTest {
         assertEquals(listOf("Notes"), words.namesIn(listOf("Verify it\u2019s you", "This app is protected with app lock", "Notes\u200E ")))
         assertEquals(listOf("Notes", "Diary"), words.namesIn(listOf("\u2068Notes\u2069 and Diary are protected with app lock")))
         assertTrue(words.isPromptWindow(" Verify it\u2019s you\u200F"))
+    }
+
+    @Test
+    fun coverRecognisesBothQpr3Beta5AndEarlierActivityNames() {
+        assertTrue(SystemAppLock.isCover(SystemAppLock.PACKAGE, SystemAppLock.COVER_CLASS))
+        assertTrue(SystemAppLock.isCover(SystemAppLock.PACKAGE, SystemAppLock.LEGACY_COVER_CLASS))
+        assertFalse(SystemAppLock.isCover(SystemAppLock.PACKAGE, "com.android.internal.app.ResolverActivity"))
+        assertFalse(SystemAppLock.isCover("com.example.fake", SystemAppLock.COVER_CLASS))
+
+        // Earlier QPR3 beta cover class still lowers BioKey's tap cover and avoids double prompting.
+        tapIcon("Notes")
+        assertTrue(shield().isShowing)
+        onScreen(window(coverWindowId, SystemAppLock.PACKAGE), window(1, launcher, active = false))
+        send(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, SystemAppLock.PACKAGE, SystemAppLock.LEGACY_COVER_CLASS, windowId = coverWindowId, wait = 100)
+        assertFalse(shield().isShowing)
+        androidAsksForNotes()
+        androidLetsThrough(x)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+        assertEquals(emptyList<String>(), covered(x))
+    }
+
+    @Test
+    fun threeAndFourOrMoreAppPromptsNameOnlyExplicitlyListedApps() {
+        val photos = "com.example.photos"
+        val bank = "com.example.bank"
+        install(photos, "Photos")
+        install(bank, "Bank")
+        vault.setAppLock(other, true)
+        vault.setAppLock(bank, true)
+
+        val fourOrMore = "{count, plural, =1 {{app1}, {app2}, {app3}, and # other app are protected with app lock} " +
+            "other {{app1}, {app2}, {app3}, and # other apps are protected with app lock} }"
+        val words = SystemAppLockPrompt(
+            oneApp = oneApp,
+            twoApps = "%1\$s and %2\$s are protected with app lock",
+            threeApps = "%1\$s, %2\$s, and %3\$s are protected with app lock",
+            title = title,
+            fourOrMoreApps = fourOrMore
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            words.namesIn(listOf(title, "Notes, Diary, and Photos are protected with app lock"))
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            words.namesIn(listOf(title, "Notes, Diary, Photos, and 1 other app are protected with app lock"))
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            words.namesIn(listOf(title, "Notes, Diary, Photos, and 3 other apps are protected with app lock"))
+        )
+
+        // Localized ICU plural format without spaces around '#' (e.g. Slovak) or reordered text (Tagalog).
+        val tagalog = SystemAppLockPrompt(
+            oneApp = "Pinoprotektahan ng app lock ang app na ito",
+            fourOrMoreApps = "{count,plural, =1{Pinoprotektahan ng app lock ang {app1}, {app2}, {app3}, at # pang app}" +
+                "other{Pinoprotektahan ng app lock ang {app1}, {app2}, {app3}, at # pang app}}"
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            tagalog.namesIn(listOf("Pinoprotektahan ng app lock ang Notes, Diary, Photos, at 2 pang app"))
+        )
+
+        // End-to-end: named locked apps (Notes, Diary) open once; the unnamed 4th locked app (Bank) still asks BioKey.
+        engine.get().androidLock.promptWords = words
+        androidCoverComesUp()
+        androidPromptSays(title, "Notes, Diary, Photos, and 1 other app are protected with app lock")
+        androidLetsThrough(x)
+        androidLetsThrough(other)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.GRACE_5_MINUTES))
+        assertTrue(LockStateTracker.isAppUnlocked(other, LockTimeoutMode.GRACE_5_MINUTES))
+        androidLetsThrough(bank)
+        assertFalse(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
+        assertEquals(listOf("Covered $bank (opened)"), covered(bank))
     }
 }

@@ -83,14 +83,29 @@ class ForegroundRulesTest {
         assertTrue(queries.any { it.action == "android.view.InputMethod" })
     }
 
+    private fun installSystem(vararg pkgs: String) {
+        val pm = shadowOf(context.packageManager)
+        for (pkg in pkgs) {
+            pm.installPackage(PackageInfo().apply {
+                packageName = pkg
+                applicationInfo = ApplicationInfo().apply {
+                    packageName = pkg
+                    flags = ApplicationInfo.FLAG_SYSTEM
+                }
+            })
+        }
+    }
+
     @Test
     fun aCustomTabIsAHelperButTheBrowserIsNot() {
+        installSystem("com.android.chrome")
         assertFalse(ForegroundRules.isHopHelper(context, "com.android.chrome", "org.chromium.chrome.browser.ChromeTabbedActivity"))
         assertTrue(ForegroundRules.isHopHelper(context, "com.android.chrome", "org.chromium.chrome.browser.customtabs.CustomTabActivity"))
     }
 
     @Test
     fun aPlaySheetOrListingIsAHelperButNotAFloatingWindow() {
+        installSystem("com.android.vending")
         // Buying, rating or updating from inside an app keeps its session, in both engines.
         assertTrue(ForegroundRules.isHopTarget(context, "com.android.vending", null))
         // Still an app: a locked Play Store is covered like any other.
@@ -99,6 +114,7 @@ class ForegroundRulesTest {
 
     @Test
     fun googlePasswordManagerIsAHelper() {
+        installSystem(PasswordManager.CREDENTIAL_MANAGER)
         // Copying a password across from it keeps the app's session.
         assertTrue(ForegroundRules.isHopHelper(context, PasswordManager.VIRTUAL_PACKAGE, null))
         assertTrue(ForegroundRules.isHopHelper(context, PasswordManager.CREDENTIAL_MANAGER, null))

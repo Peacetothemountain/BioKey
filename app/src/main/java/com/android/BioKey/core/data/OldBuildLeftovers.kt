@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import java.io.File
 import java.security.KeyStore
+import com.android.BioKey.core.bestEffort
 
 /**
  * Clears what an abandoned build of 2.0 ("2.0.0-fortress", version code 20, never released) left
@@ -37,7 +38,7 @@ object OldBuildLeftovers {
         if (folders.isEmpty()) return false
         // The keys first: with the folder gone, a failure here would never be tried again.
         val keysGone = runCatching { deleteKeys(KEYS) }.isSuccess
-        if (keysGone) folders.forEach { runCatching { it.deleteRecursively() } }
+        if (keysGone) folders.forEach { bestEffort { it.deleteRecursively() } }
         DiagnosticLog.log(
             if (keysGone) "Cleared what the unreleased 2.0.0-fortress build left on this phone"
             else "Couldn't clear the keys the unreleased 2.0.0-fortress build left; tried again next start"

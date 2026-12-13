@@ -254,6 +254,10 @@ object ProtectionGaps {
     }
     @VisibleForTesting
     internal var sdk: () -> Int = { Build.VERSION.SDK_INT }
+    @VisibleForTesting
+    internal var sdkFull: () -> Int = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) Build.VERSION.SDK_INT_FULL else 0
+    }
 
     /** The phone's own (user-set) clock, which Android's exit records use. */
     @VisibleForTesting
@@ -382,6 +386,7 @@ object ProtectionGaps {
         val elapsed = elapsed
         val bootCount = bootCount
         val sdk = sdk
+        val sdkFull = sdkFull
         val wallNow = wallNow
         val updatedAt = updatedAt
         val storageFromBefore = storageFromBefore
@@ -392,6 +397,7 @@ object ProtectionGaps {
             this.elapsed = elapsed
             this.bootCount = bootCount
             this.sdk = sdk
+            this.sdkFull = sdkFull
             this.wallNow = wallNow
             this.updatedAt = updatedAt
             this.storageFromBefore = storageFromBefore
@@ -452,9 +458,9 @@ object ProtectionGaps {
             val latest = same.maxByOrNull { it.seq }
             if (latest != null && same.size >= MAX_SAME_UNSEEN) {
                 seq = latest.seq
-                save(p, list.map { if (it === latest) it.copy(from = now, to = now).stamped(context) else it }.fresh(context))
+                save(p, list.map { if (it === latest) it.copy(from = now, to = now).stamped(context) else it }.fresh(context), commit = kind.holds)
             } else {
-                save(p, (listOf(Gap(now, now, kind, seq, detail).stamped(context)) + list).fresh(context))
+                save(p, (listOf(Gap(now, now, kind, seq, detail).stamped(context)) + list).fresh(context), commit = kind.holds)
             }
         }
         // A change made during a hold is recorded under the screen-lock kind whatever opened
@@ -513,6 +519,11 @@ object ProtectionGaps {
             // can't make a new one look old.
             val seenExits = p.getStringSet(KEY_EXITS_SEEN, null)
             val exits = exits(context)
+            // Android 17 QPR3 (37.2) and Android 18+ report deterministic memory-limiter and
+            // system-anomaly exits: record unseen ones in the diagnostic log for troubleshooting.
+            if (seenExits != null && sdk() >= Build.VERSION_CODES.BAKLAVA && sdkFull() >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2) {
+                logNotableExits(exits, seenExits)
+            }
             val update = updatedAt(context)
             // Only a real update excuses a stop near it: the time it happened changed since an engine
             // last ran. (A date set to the last update's, then a force stop, isn't one.)
@@ -560,7 +571,11 @@ object ProtectionGaps {
             cleared(p)?.takeIf { setUp }?.let { found += Gap(it.after.coerceAtMost(now), now, Kind.DATA_CLEARED, unknownStart = !it.known) }
             if (setUp && found.isNotEmpty()) {
                 recorded = true
-                save(p, (found.map { it.copy(seq = UnlockAttempts.nextSeq(context)).stamped(context) } + _gaps.value).fresh(context))
+                save(
+                    p,
+                    (found.map { it.copy(seq = UnlockAttempts.nextSeq(context)).stamped(context) } + _gaps.value).fresh(context),
+                    commit = found.any { it.kind.holds }
+                )
                 found.forEach {
                     val length = if (it.unknownStart) "a time that can't be told" else logDuration(it.to - it.from)
                     DiagnosticLog.log("Protection was off for $length (${it.kind.name.lowercase().replace('_', ' ')})")
@@ -585,6 +600,19 @@ object ProtectionGaps {
         }
         // Told the next time the phone is unlocked, with any failed unlocks.
         if (recorded) UnlockAttempts.onActivity(context)
+    }
+
+    @SuppressLint("InlinedApi")
+    private fun logNotableExits(exits: List<Pair<Long, Int>>, seenExits: Set<String>) {
+        for ((at, why) in exits) {
+            if (at.toString() in seenExits) continue
+            when (why) {
+                ApplicationExitInfo.REASON_MEMORY_LIMITER ->
+                    DiagnosticLog.log("BioKey's process was stopped by Android's memory limiter")
+                ApplicationExitInfo.REASON_ANOMALY ->
+                    DiagnosticLog.log("BioKey's process was stopped due to a system anomaly")
+            }
+        }
     }
 
     /**
@@ -700,7 +728,7 @@ object ProtectionGaps {
     /** Where screen-lock changes are recorded: in order, off the main thread. */
     @VisibleForTesting
     internal var recorder: java.util.concurrent.ExecutorService =
-        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-records").apply { isDaemon = true } }
+        com.android.BioKey.core.BioKeyExecutors.singleLane("biokey-records")
 
     private val recordedOnce = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
 
@@ -770,12 +798,18 @@ object ProtectionGaps {
 
     fun restore(context: Context, gaps: List<Gap>) {
         val p = load(context) ?: return
-        synchronized(lock) { save(p, (_gaps.value + gaps).distinctBy { it.seq }.fresh(context)) }
+        synchronized(lock) { save(p, (_gaps.value + gaps).distinctBy { it.seq }.fresh(context), commit = gaps.any { it.kind.holds }) }
     }
 
-    private fun save(p: SharedPreferences, list: List<Gap>) {
+    /**
+     * Persists [list]. Only passes `commit = true` when a new crash-critical hold record
+     * ([Kind.holds]) is being written (which happens off the main thread); once a hold is durable
+     * on disk, SharedPreferences' atomic `.bak` rename keeps it safe across subsequent async
+     * `apply()` writes without blocking UI threads on `fsync` for 7+ days.
+     */
+    private fun save(p: SharedPreferences, list: List<Gap>, commit: Boolean = false) {
         _gaps.value = list
-        p.edit(commit = list.any { it.kind.holds }) {
+        p.edit(commit = commit) {
             putString(KEY_GAPS, JSONArray().apply {
                 list.forEach {
                     put(

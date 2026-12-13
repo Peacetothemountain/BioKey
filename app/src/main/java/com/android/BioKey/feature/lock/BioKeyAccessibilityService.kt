@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.android.BioKey.core.bestEffort
 
 /**
  * Enforcement engine: covers locked apps with [LockScreenActivity] until the owner authenticates.
@@ -110,6 +111,8 @@ class BioKeyAccessibilityService : AccessibilityService() {
 
         /** With sessions kept through a screen-off, how often the phone is asked whether it has locked ([checkPhoneLockInTheDark]). */
         private const val PHONE_LOCK_CHECK_MS = 2_000L
+        /** Upper bound for [checkPhoneLockInTheDark] once Smart Lock is confirmed holding the phone unlocked. */
+        private const val PHONE_LOCK_CHECK_MAX_MS = 15_000L
 
         /** Window events, always on. Clicks and content changes only while needed: see [applyEventTypes]. */
         private const val BASE_EVENT_TYPES = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED
@@ -274,6 +277,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         override fun mayCover(pkg: String) = isCoverableByVisibility(pkg) && !isLauncher(pkg) && pkg !in maskedApps() &&
             needsCover(pkg) && !LockStateTracker.isRegularLockPending(pkg) && !letsThroughOverKeyguard(pkg)
         override fun appTitled(title: String) = labels.appTitled(title, vault.getLockedPackages())?.takeIf { it != packageName }
+        override fun lockedTitled(title: String) = labels.lockedTitled(title, vault.getLockedPackages()).filter { it != packageName }
         // App names and the screen titles apps declare (from the package manager) only: what a
         // window's own events say about it is never kept, as the disclosure promises.
         override fun isTitleOf(pkg: String, title: String) = labels.isTitleOf(pkg, title, vault.getLockedPackages())
@@ -379,6 +383,20 @@ class BioKeyAccessibilityService : AccessibilityService() {
         override fun onChange(selfChange: Boolean) = ForegroundRules.onInputMethodsChanged(this@BioKeyAccessibilityService)
     }
 
+    /** Screensaver settings cached on the main thread and invalidated on change (eliminates per-event Settings.Secure IPCs). */
+    private var cachedScreensaversOn: Boolean? = null
+    private var cachedScreensaverApps: Set<String>? = null
+    private val screensaverObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            cachedScreensaversOn = null
+            cachedScreensaverApps = null
+        }
+    }
+
+    /** Main-thread scratch rects for [isUncovered] and [noteOnDisplay] (zero per-event allocations). */
+    private val scratchDisplay = Rect()
+    private val scratchBounds = Rect()
+
     private var userUnlockedReceiver: BroadcastReceiver? = null
     /** [initServiceComponents] has been asked for: by the unlock, or by the look after registering for it. */
     private val initStarted = AtomicBoolean(false)
@@ -411,7 +429,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private fun initOnce() {
         if (!initStarted.compareAndSet(false, true)) return
         userUnlockedReceiver?.let {
-            runCatching { unregisterReceiver(it) }
+            bestEffort { unregisterReceiver(it) }
             userUnlockedReceiver = null
         }
         initServiceComponents()
@@ -437,10 +455,13 @@ class BioKeyAccessibilityService : AccessibilityService() {
         ForegroundRules.warmUp(this)
         AppInfoCache.onConfiguration(resources.configuration)
         androidLock.onLanguage()
-        runCatching {
+        bestEffort {
             contentResolver.registerContentObserver(
                 Settings.Secure.getUriFor(Settings.Secure.ENABLED_INPUT_METHODS), false, inputMethodObserver
             )
+            contentResolver.registerContentObserver(Settings.Secure.getUriFor("screensaver_enabled"), false, screensaverObserver)
+            contentResolver.registerContentObserver(Settings.Secure.getUriFor("screensaver_components"), false, screensaverObserver)
+            contentResolver.registerContentObserver(Settings.Secure.getUriFor("screensaver_default_component"), false, screensaverObserver)
         }
         ContextCompat.registerReceiver(
             this,
@@ -626,7 +647,11 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private var appliedEventTypes = BASE_EVENT_TYPES
     private var eventSettings: AccessibilityServiceInfo? = null
 
-    private val recents by lazy { RecentsWatcher(this, ::activeRoot, ::onClosedFromRecents, ::onClearAllRecents) }
+    private var recentsCreated = false
+    private val recents by lazy {
+        recentsCreated = true
+        RecentsWatcher(this, ::activeRoot, ::onClosedFromRecents, ::onClearAllRecents)
+    }
 
     private fun updateContentMonitoring(enable: Boolean) {
         contentForSelfProtection = enable
@@ -636,7 +661,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
     /** The launcher is (or isn't) in front: watch its taps, and Recents while an app has a session to end there. */
     private fun watchLauncher(inFront: Boolean) {
         val watchRecents = inFront && anySession()
-        if (!watchRecents) recents.reset()
+        if (!watchRecents && recentsCreated) recents.reset()
         launcherInFront = inFront
         contentForRecents = watchRecents
         applyEventTypes()
@@ -713,6 +738,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
             var exitTransition: Boolean? = null
             val display = displayOf(event)
             var screensaverWindow = false
+            var resolvedTarget: String? = null
             if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPkg != null) {
                 // Android's own App lock is asking: its prompt must stay in view (see AndroidAppLockWatch.onCover).
                 if (SystemAppLock.isCover(eventPkg, eventCls)) androidLock.onCover(event.windowId)
@@ -720,7 +746,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
                 if (eventPkg == SYSTEM_UI) androidLock.readPrompt()
                 // Fast path: cover a locked app before any other work. The shield covers the
                 // phone's own screen only: an app on another display gets its lock screen there.
-                val target = resolveForegroundPackage(event)
+                val target = resolveForegroundPackage(event).also { resolvedTarget = it }
                 // Let through by Android's App lock a moment ago: unlocked now, unless BioKey must ask too.
                 if (target != null) androidLock.checkPassed(target)
                 // Named by the prompt that unlocked the app beside it moments ago: on screen now, so unlocked too.
@@ -752,13 +778,13 @@ class BioKeyAccessibilityService : AccessibilityService() {
                                 eventPkg != "com.android.settings" &&
                                 eventPkg != "com.android.systemui" &&
                                 eventPkg !in ForegroundRules.inputMethods(this) &&
-                                eventPkg !in ForegroundRules.SYSTEM_OVERLAYS
+                                !ForegroundRules.isSystemOverlay(this, eventPkg)
                             )
                         )
                 ) {
                     credentialScreenGone()
                 }
-                val inSelfProtHost = SelfProtectionDetector.isHostPackage(eventPkg) && !isConfirmingDeviceCredential
+                val inSelfProtHost = SelfProtectionDetector.isHostPackage(this, eventPkg) && !isConfirmingDeviceCredential
                 if (inSelfProtHost) {
                     activeSelfProtectionHost = eventPkg
                     updateContentMonitoring(needsSelfProtectionMonitoring())
@@ -770,7 +796,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
             }
 
             // Self-protection runs first: installers count as system overlays below.
-            if (eventPkg != null && SelfProtectionDetector.isHostPackage(eventPkg) && !isConfirmingDeviceCredential) {
+            if (eventPkg != null && SelfProtectionDetector.isHostPackage(this, eventPkg) && !isConfirmingDeviceCredential) {
                 if (SecurityEngine.INSTANCE.isAuthenticatingFor(SELF_PROTECTION_PENDING_KEY) ||
                     LockStateTracker.isRegularLockPending(SELF_PROTECTION_PENDING_KEY)
                 ) {
@@ -805,7 +831,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
 
             if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
 
-            val target = resolveForegroundPackage(event) ?: return
+            val target = resolvedTarget ?: resolveForegroundPackage(event) ?: return
             // A chat head or floating widget of an app that isn't locked says nothing about which
             // app is in front. A locked app's own floating window is still covered (fail closed).
             if (!vault.isAppLocked(target) && isFloatingWindow(event.windowId)) {
@@ -1165,8 +1191,41 @@ class BioKeyAccessibilityService : AccessibilityService() {
 
     /** The apps whose screens [list] shows, as far as their windows are already known: see [hasScreenShowing]. */
     private fun noteOnDisplay(list: List<AccessibilityWindowInfo>) {
+        if (list.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
-        for (w in list) {
+        var singleDisplay = true
+        var hasSystem = false
+        val firstDisplay = list[0].displayId
+        for (i in list.indices) {
+            val w = list[i]
+            if (w.displayId != firstDisplay) singleDisplay = false
+            if (w.type == AccessibilityWindowInfo.TYPE_SYSTEM) hasSystem = true
+        }
+        if (singleDisplay) {
+            var minW = 0f
+            var minH = 0f
+            if (hasSystem) {
+                scratchDisplay.setEmpty()
+                for (i in list.indices) {
+                    list[i].getBoundsInScreen(scratchBounds)
+                    scratchDisplay.union(scratchBounds)
+                }
+                minW = scratchDisplay.width() * 0.9f
+                minH = scratchDisplay.height() * 0.9f
+            }
+            for (i in list.indices) {
+                val w = list[i]
+                if (hasSystem && w.type == AccessibilityWindowInfo.TYPE_SYSTEM) {
+                    w.getBoundsInScreen(scratchBounds)
+                    if (scratchBounds.width() >= minW && scratchBounds.height() >= minH) return
+                } else if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.id !in screensaverWindows) {
+                    (windowPackages[w.id] ?: attributedWindows[w.id])?.let { onDisplayAt[it] = now }
+                }
+            }
+            return
+        }
+        for (i in list.indices) {
+            val w = list[i]
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION || w.id in screensaverWindows || !isUncovered(list, w)) continue
             (windowPackages[w.id] ?: attributedWindows[w.id])?.let { onDisplayAt[it] = now }
         }
@@ -1222,26 +1281,48 @@ class BioKeyAccessibilityService : AccessibilityService() {
         var focused: Pair<String, CharSequence?>? = null
         var activeId = -1
         var focusedId = -1
+        val lockedNow = vault.getLockedPackages()
+        val lastFg = foregroundPackage
+        val lastFgOpen = lastFg != null && (!vault.isAppLocked(lastFg) || LockStateTracker.isAppUnlocked(lastFg, vault.getTimeoutMode(lastFg)))
         for (w in windowList) {
             liveIds += w.id
             windowTypes[w.id] = w.type
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION || w.id in screensaverWindows) continue
             // Windows that hide from non-tool accessibility services (accessibility-data-sensitive,
-            // e.g. BioKey's own) can't be identified unless attributed: count them as some other app.
-            val pkg = packageOf(w) ?: SessionRules.UNIDENTIFIED_APP
-            visible += pkg
+            // e.g. BioKey's own or banking apps) can't be read via root: attribute BioKey's own
+            // window and locked apps whose launcher/activity title matches before MaskController
+            // runs, so unfocused split-screen, PiP, and secondary-display windows are covered too.
+            var pkg = packageOf(w)
+            if (pkg == null) {
+                val titleStr = w.title?.toString()?.takeIf { it.isNotBlank() }
+                if (LockStateTracker.ownScreenShowing && !LockScreenActivity.isLockScreenResumed && ownTitle != null && titleStr == ownTitle) {
+                    pkg = packageName
+                } else if (titleStr != null && !(lastFgOpen && labels.isTitleOf(lastFg, titleStr, lockedNow))) {
+                    val lockedMatches = labels.lockedTitled(titleStr, lockedNow).filter { it != packageName }
+                    val blockedByOpenLast = lastFgOpen && lockedMatches.any { it in PasswordManager.aliasesOf(lastFg) }
+                    if (!blockedByOpenLast) {
+                        val candidate = lockedMatches.firstOrNull { isCoverableByVisibility(it) && !isLauncher(it) && needsCover(it) }
+                        if (candidate != null) {
+                            pkg = candidate
+                            windowPackages[w.id] = candidate
+                        }
+                    }
+                }
+            }
+            val resolved = pkg ?: SessionRules.UNIDENTIFIED_APP
+            visible += resolved
             if (w.isInPictureInPictureMode) {
-                pipWindows.putIfAbsent(pkg, w.id)
+                pipWindows.putIfAbsent(resolved, w.id)
             } else {
-                windowed += pkg
-                displayOf.putIfAbsent(pkg, w.displayId)
+                windowed += resolved
+                displayOf.putIfAbsent(resolved, w.displayId)
             }
             if (active == null && w.isActive) {
-                active = pkg to w.title
+                active = resolved to w.title
                 activeId = w.id
             }
             if (focused == null && w.isFocused) {
-                focused = pkg to w.title
+                focused = resolved to w.title
                 focusedId = w.id
             }
         }
@@ -1334,7 +1415,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         // BioKey's own settings pages in split screen or a window event that was missed.
         if (coverAllowed && visible.size > 1) {
             for (pkg in visible) {
-                if (SelfProtectionDetector.isHostPackage(pkg) && shouldGuardSelf() &&
+                if (SelfProtectionDetector.isHostPackage(this, pkg) && shouldGuardSelf() &&
                     !LockStateTracker.isRecentlyAbandoned(SELF_PROTECTION_PENDING_KEY) &&
                     (selfProtection?.isGuardedScreen(pkg, null) == true)
                 ) {
@@ -1548,7 +1629,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (!SelfProtectionDetector.isHostPackage(target)) {
+        if (!SelfProtectionDetector.isHostPackage(this, target)) {
             mainHandler.removeCallbacks(revokeSelfProtectionAfterExitRunnable)
             LockStateTracker.clearSelfProtection()
             if (LockStateTracker.isExternalNavigationActive()) {
@@ -1693,10 +1774,11 @@ class BioKeyAccessibilityService : AccessibilityService() {
             screensaverAppCoveredAt = target to SystemClock.elapsedRealtime()
             raiseShield(target) { }
             mainHandler.postDelayed({
+                if (!isRunning) return@postDelayed
                 if (LockStateTracker.screensaverShowing) {
                     if (shield.targetPackage == target) shield.hide()
                     LockStateTracker.clearRegularLockPending(target)
-                } else if (isRunning) {
+                } else {
                     launchLockScreen(target, isSelfProtection = false, displayId)
                 }
             }, SCREENSAVER_SETTLE_MS)
@@ -1761,16 +1843,24 @@ class BioKeyAccessibilityService : AccessibilityService() {
      * on screen is covered behind the keyguard ([onLockAll]). Window changes in the dark say so
      * too; this is for a lock they missed.
      */
+    private var phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
+
     private fun checkPhoneLockInTheDark() {
+        phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
         mainHandler.removeCallbacks(phoneLockCheck)
-        mainHandler.postDelayed(phoneLockCheck, PHONE_LOCK_CHECK_MS)
+        mainHandler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
     }
 
     private val phoneLockCheck: Runnable = Runnable {
         guarded("Phone lock check") {
             if (!isRunning || !LockStateTracker.awaitingPhoneLock || isInteractive()) return@guarded
             LockStateTracker.onDeviceLockState(isDeviceLocked(), ::isKeyguardUpInTheDark)
-            if (LockStateTracker.awaitingPhoneLock) mainHandler.postDelayed(phoneLockCheck, PHONE_LOCK_CHECK_MS)
+            if (LockStateTracker.awaitingPhoneLock) {
+                if (LockStateTracker.isTrustedKeyguardSeen) {
+                    phoneLockCheckDelay = (phoneLockCheckDelay * 2).coerceAtMost(PHONE_LOCK_CHECK_MAX_MS)
+                }
+                mainHandler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+            }
         }
     }
 
@@ -1875,30 +1965,45 @@ class BioKeyAccessibilityService : AccessibilityService() {
      * listed above it.
      */
     private fun isUncovered(list: List<AccessibilityWindowInfo>, w: AccessibilityWindowInfo): Boolean {
-        // The display's extent, as its windows show it (a folded phone's outer screen is smaller).
-        val display = Rect()
-        val bounds = Rect()
-        for (other in list) {
-            if (other.displayId != w.displayId) continue
-            other.getBoundsInScreen(bounds)
-            display.union(bounds)
+        val displayId = w.displayId
+        var hasSystemAbove = false
+        for (i in list.indices) {
+            val other = list[i]
+            if (other.id == w.id) break
+            if (other.displayId == displayId && other.type == AccessibilityWindowInfo.TYPE_SYSTEM) {
+                hasSystemAbove = true
+                break
+            }
         }
-        for (other in list) {
+        if (!hasSystemAbove) return true
+        // The display's extent, as its windows show it (a folded phone's outer screen is smaller).
+        scratchDisplay.setEmpty()
+        for (i in list.indices) {
+            val other = list[i]
+            if (other.displayId != displayId) continue
+            other.getBoundsInScreen(scratchBounds)
+            scratchDisplay.union(scratchBounds)
+        }
+        val minW = scratchDisplay.width() * 0.9f
+        val minH = scratchDisplay.height() * 0.9f
+        for (i in list.indices) {
+            val other = list[i]
             if (other.id == w.id) return true
-            if (other.displayId != w.displayId || other.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
-            other.getBoundsInScreen(bounds)
-            if (bounds.width() >= display.width() * 0.9f && bounds.height() >= display.height() * 0.9f) return false
+            if (other.displayId != displayId || other.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
+            other.getBoundsInScreen(scratchBounds)
+            if (scratchBounds.width() >= minW && scratchBounds.height() >= minH) return false
         }
         return true
     }
 
     /** The apps whose screensavers are chosen in Android's settings ("screensaver_components"). */
-    private fun screensaverApps(): Set<String> = runCatching {
+    private fun screensaverApps(): Set<String> = cachedScreensaverApps ?: runCatching {
         // The one chosen, or Android's default when none was.
         val chosen = Settings.Secure.getString(contentResolver, "screensaver_components")?.takeIf { it.isNotBlank() }
             ?: Settings.Secure.getString(contentResolver, "screensaver_default_component").orEmpty()
-        chosen.split(',').mapNotNull { ComponentName.unflattenFromString(it.trim())?.packageName }.toSet()
-    }.getOrDefault(emptySet())
+        if (chosen.isEmpty()) emptySet()
+        else chosen.split(',').mapNotNullTo(HashSet()) { ComponentName.unflattenFromString(it.trim())?.packageName }
+    }.getOrDefault(emptySet()).also { cachedScreensaverApps = it }
 
     /**
      * Whether [event] is from a screensaver's window: its own activity, or (Photos', the Clock's) a
@@ -1927,7 +2032,9 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private fun isViewClass(cls: String) = cls.startsWith("android.widget.") || cls.startsWith("android.view.")
 
     /** Whether screensavers are switched on in Android's settings (off, or unknown: no screensaver windows). */
-    private fun screensaversOn() = runCatching { Settings.Secure.getInt(contentResolver, "screensaver_enabled", 0) == 1 }.getOrDefault(false)
+    private fun screensaversOn(): Boolean = cachedScreensaversOn ?: runCatching {
+        Settings.Secure.getInt(contentResolver, "screensaver_enabled", 0) == 1
+    }.getOrDefault(false).also { cachedScreensaversOn = it }
 
     /**
      * Windows taken for a screensaver's with none started since ([SCREENSAVER_WINDOW_MS]): an
@@ -1990,7 +2097,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
                 scheduleReconcile(0L)
                 return
             }
-            if (SelfProtectionDetector.isHostPackage(pkg) && !isConfirmingDeviceCredential) {
+            if (SelfProtectionDetector.isHostPackage(this, pkg) && !isConfirmingDeviceCredential) {
                 activeSelfProtectionHost = pkg
                 updateContentMonitoring(needsSelfProtectionMonitoring())
                 if (shouldGuardSelf() && (selfProtection?.isGuardedScreen(pkg, null) == true)) {
@@ -2062,10 +2169,12 @@ class BioKeyAccessibilityService : AccessibilityService() {
         LockStateTracker.markLockAbandoned(SELF_PROTECTION_PENDING_KEY)
         LockStateTracker.clearSelfProtection()
         mainHandler.postDelayed({
+            if (!isRunning) return@postDelayed
             guarded("Leaving a guarded page") {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 shield.hide()
                 mainHandler.postDelayed({
+                    if (!isRunning) return@postDelayed
                     guarded("Leaving a guarded page") {
                         val host = activeSelfProtectionHost
                         if (host != null && shouldGuardSelf() && (selfProtection?.isGuardedScreen(host, null) == true)) {
@@ -2088,7 +2197,9 @@ class BioKeyAccessibilityService : AccessibilityService() {
      */
     private fun resolveForegroundPackage(event: AccessibilityEvent): String? {
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return null
-        return PasswordManager.resolve(pkg, event.className?.toString(), event.text.joinToString(" ")) ?: pkg
+        if (pkg != PasswordManager.GMS && pkg != PasswordManager.CREDENTIAL_MANAGER) return pkg
+        val title = if (pkg == PasswordManager.GMS && event.text.isNotEmpty()) event.text.joinToString(" ") else null
+        return PasswordManager.resolve(pkg, event.className?.toString(), title) ?: pkg
     }
 
     private fun isLauncher(pkg: String): Boolean = ForegroundRules.isLauncher(this, pkg)
@@ -2097,6 +2208,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private fun isDeviceCredentialScreen(pkg: String, cls: String): Boolean {
         if (!SecurityEngine.INSTANCE.isAuthenticating()) return false
         if (pkg != "com.android.settings" && pkg != "com.miui.securitycenter" && pkg != "com.android.systemui") return false
+        if (!ForegroundRules.isSystemPackage(this, pkg)) return false
         return SelfProtectionDetector.isCredentialConfirmationClass(cls)
     }
 
@@ -2104,7 +2216,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         if (pkg == PasswordManager.VIRTUAL_PACKAGE) return false
         // A floating system window, unless its app is one the user locked (Digital Wellbeing, with
         // its icon turned on): then its screens are that app's, covered from their first event.
-        if (pkg in ForegroundRules.SYSTEM_OVERLAYS) return !vault.isAppLocked(pkg)
+        if (ForegroundRules.isSystemOverlay(this, pkg)) return !vault.isAppLocked(pkg)
         // Anything of Credential Manager's that isn't the password manager is a passkey/sign-in
         // sheet over another app.
         if (pkg == PasswordManager.CREDENTIAL_MANAGER) return true
@@ -2121,7 +2233,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private fun isStillExposed(target: String): Boolean = if (target == SELF_PROTECTION_PENDING_KEY) {
         val foreground = activeRoot()?.let { root -> root.packageName?.toString().also { root.release() } }
             ?: foregroundPackage
-        foreground != null && SelfProtectionDetector.isHostPackage(foreground) && shouldGuardSelf() && (selfProtection?.isGuardedScreen(foreground, null) == true)
+        foreground != null && SelfProtectionDetector.isHostPackage(this, foreground) && shouldGuardSelf() && (selfProtection?.isGuardedScreen(foreground, null) == true)
     } else {
         !LockStateTracker.isAppUnlocked(target, vault.getTimeoutMode(target)) && isUnderShield(target)
     }
@@ -2258,11 +2370,20 @@ class BioKeyAccessibilityService : AccessibilityService() {
         super.onConfigurationChanged(newConfig)
         if (::shield.isInitialized) shield.onConfigurationChanged()
         if (::maskControl.isInitialized) maskControl.refreshPalette()
-        if (::vault.isInitialized && AppInfoCache.onConfiguration(newConfig)) {
-            AppInfoCache.reload(this, vault.getLockedPackages())
-            // In the new language, as Android's prompt and the launcher's "Clear all" now are.
-            androidLock.onLanguage()
-            recents.onLanguage()
+        if (::vault.isInitialized) {
+            when (AppInfoCache.onConfigurationChange(newConfig)) {
+                AppInfoCache.ConfigChange.FULL -> {
+                    AppInfoCache.reload(this, vault.getLockedPackages())
+                    // In the new language, as Android's prompt and the launcher's "Clear all" now are.
+                    androidLock.onLanguage()
+                    recents.onLanguage()
+                }
+                AppInfoCache.ConfigChange.THEME_ONLY -> {
+                    // Only light/dark changed: keep all rendered icons, labels, and accents intact.
+                    AppInfoCache.refreshSchemes(this, vault.getLockedPackages())
+                }
+                AppInfoCache.ConfigChange.NONE -> Unit
+            }
         }
     }
 
@@ -2278,10 +2399,10 @@ class BioKeyAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         onStopped()
         userUnlockedReceiver?.let {
-            runCatching { unregisterReceiver(it) }
+            bestEffort { unregisterReceiver(it) }
             userUnlockedReceiver = null
         }
-        runCatching { unregisterReceiver(deviceStateReceiver) }
+        bestEffort { unregisterReceiver(deviceStateReceiver) }
         super.onDestroy()
     }
 
@@ -2315,23 +2436,22 @@ class BioKeyAccessibilityService : AccessibilityService() {
         activeService = null
         isConfirmingDeviceCredential = false
         credentialScreenSeen = false
-        mainHandler.removeCallbacks(ownScreenDidntComeBack)
-        mainHandler.removeCallbacks(reconcileRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
         reconcileScheduled = false
         reconcileDueAt = 0L
-        mainHandler.removeCallbacks(trailingSelfProtectionRunnable)
-        mainHandler.removeCallbacks(revokeSelfProtectionAfterExitRunnable)
-        mainHandler.removeCallbacks(phoneLockCheck)
+        awaitingOverKeyguard.clear()
         androidLock.clear()
         if (::maskControl.isInitialized) maskControl.stop()
-        mainHandler.removeCallbacksAndMessages(ABANDON_TOKEN)
         // A Recents look still pending would end a session after the service has gone.
-        recents.reset()
+        if (recentsCreated) recents.reset()
         LockStateTracker.removeLockAllListener(onLockAll)
         LockStateTracker.removeLockAbandonedListener(onLockAbandoned)
         LockStateTracker.removeAppUnlockListener(onAppUnlocked)
         LockStateTracker.removeAppLockListener(onAppLocked)
-        runCatching { contentResolver.unregisterContentObserver(inputMethodObserver) }
+        bestEffort { contentResolver.unregisterContentObserver(inputMethodObserver) }
+        bestEffort { contentResolver.unregisterContentObserver(screensaverObserver) }
+        cachedScreensaversOn = null
+        cachedScreensaverApps = null
         // Nothing enforces sessions while the service is gone, so none may outlive it.
         LockStateTracker.lockAll(reason = "accessibility engine stopped")
         if (::shield.isInitialized) shield.destroy()

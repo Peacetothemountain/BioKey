@@ -62,6 +62,7 @@ class OnePromptTest {
         LockScreenActivity.forgetResumeForTests()
         install(x, "Notes")
         install(y, "Diary")
+        install("com.android.settings", "Settings", system = true)
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         vault.setAppLock(x, true)
@@ -81,12 +82,13 @@ class OnePromptTest {
         ForegroundRules.resetSystemLists()
     }
 
-    private fun install(pkg: String, label: String) {
+    private fun install(pkg: String, label: String, system: Boolean = false) {
         shadowOf(context.packageManager).installPackage(PackageInfo().apply {
             packageName = pkg
             applicationInfo = ApplicationInfo().apply {
                 packageName = pkg
                 nonLocalizedLabel = label
+                if (system) flags = flags or ApplicationInfo.FLAG_SYSTEM
             }
         })
     }

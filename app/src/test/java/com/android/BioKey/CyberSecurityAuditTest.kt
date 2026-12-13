@@ -19,13 +19,17 @@ import com.android.BioKey.core.data.AppText
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.security.LockStateTracker
+import com.android.BioKey.core.security.OwnerPassphrase
 import com.android.BioKey.core.security.ProtectionGaps
 import com.android.BioKey.core.security.ReinstallMemory
+import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.core.security.SecurityVault
+import com.android.BioKey.core.security.UnlockProof
 import com.android.BioKey.feature.lock.AppLabels
 import com.android.BioKey.feature.lock.BioKeyAccessibilityService
 import com.android.BioKey.feature.lock.ForegroundRules
 import com.android.BioKey.feature.lock.LockScreenActivity
+import com.android.BioKey.feature.lock.SelfProtectionDetector
 import com.android.BioKey.feature.main.checkSafeExternalFd
 import com.android.BioKey.feature.main.validateBackupUri
 import java.io.File
@@ -317,5 +321,113 @@ class CyberSecurityAuditTest {
         val emoji = "\uD83D\uDE00"
         assertEquals("ab", AppText.cleanLabel("ab$emoji", maxLength = 3))
         assertEquals("ab", AppText.cleanLog("ab$emoji", maxLength = 3))
+    }
+
+    @Test
+    fun sideloadedOverlaysHostsAndCredentialScreensFailClosed() {
+        val pm = shadowOf(context.packageManager)
+        for (spoofed in listOf("com.android.packageinstaller", "com.miui.securitycenter", "com.android.settings")) {
+            pm.installPackage(PackageInfo().apply {
+                packageName = spoofed
+                applicationInfo = ApplicationInfo().apply {
+                    packageName = spoofed
+                    flags = 0 // Sideloaded user app, not FLAG_SYSTEM
+                }
+            })
+        }
+        ForegroundRules.resetSystemLists()
+        assertFalse(ForegroundRules.isSystemOverlay(context, "com.android.packageinstaller"))
+        assertFalse(ForegroundRules.isHopTarget(context, "com.android.packageinstaller", null))
+        assertFalse(SelfProtectionDetector.isHostPackage(context, "com.miui.securitycenter"))
+        assertFalse(ForegroundRules.isSystemPackage(context, "com.android.settings"))
+
+        val controller = Robolectric.buildService(BioKeyAccessibilityService::class.java).create()
+        try {
+            BioKeyAccessibilityService::class.java.getDeclaredMethod("onServiceConnected")
+                .apply { isAccessible = true }.invoke(controller.get())
+            SecurityEngine.INSTANCE.setPromptForTests(evil)
+            controller.get().onAccessibilityEvent(AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+                packageName = "com.android.settings"
+                className = "com.android.settings.password.ConfirmDeviceCredentialActivity"
+            })
+            assertFalse(BioKeyAccessibilityService.isConfirmingDeviceCredential)
+        } finally {
+            SecurityEngine.INSTANCE.setPromptForTests(null)
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun unfocusedUnreadableSplitScreenLockedWindowIsStillCovered() {
+        val bank = "com.example.bank"
+        val notes = "com.example.notes"
+        val pm = shadowOf(context.packageManager)
+        pm.installPackage(PackageInfo().apply {
+            packageName = bank
+            applicationInfo = ApplicationInfo().apply {
+                packageName = bank
+                nonLocalizedLabel = "Bank"
+            }
+        })
+        pm.installPackage(PackageInfo().apply {
+            packageName = notes
+            applicationInfo = ApplicationInfo().apply {
+                packageName = notes
+                nonLocalizedLabel = "Notes"
+            }
+        })
+        vault.setAppLock(bank, true)
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+
+        val controller = Robolectric.buildService(BioKeyAccessibilityService::class.java).create()
+        try {
+            BioKeyAccessibilityService::class.java.getDeclaredMethod("onServiceConnected")
+                .apply { isAccessible = true }.invoke(controller.get())
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+
+            // Top half: active unlocked Notes; bottom half: unfocused unreadable locked Bank (accessibilityDataSensitive).
+            val topWin = AccessibilityWindowInfo.obtain().also { win ->
+                shadowOf(win).apply {
+                    setId(21)
+                    setType(AccessibilityWindowInfo.TYPE_APPLICATION)
+                    setDisplayId(Display.DEFAULT_DISPLAY)
+                    setBoundsInScreen(Rect(0, 0, 320, 235))
+                    setActive(true)
+                    setFocused(true)
+                    setRoot(AccessibilityNodeInfo.obtain().apply { packageName = notes })
+                }
+            }
+            val bottomWin = AccessibilityWindowInfo.obtain().also { win ->
+                shadowOf(win).apply {
+                    setId(22)
+                    setType(AccessibilityWindowInfo.TYPE_APPLICATION)
+                    setDisplayId(Display.DEFAULT_DISPLAY)
+                    setBoundsInScreen(Rect(0, 235, 320, 470))
+                    setActive(false)
+                    setFocused(false)
+                    setTitle("Bank")
+                }
+            }
+            shadowOf(controller.get()).setWindowsOnDisplay(Display.DEFAULT_DISPLAY, listOf(topWin, bottomWin))
+            controller.get().onAccessibilityEvent(AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+                packageName = notes
+                className = "$notes.MainActivity"
+            })
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+            assertTrue(
+                DiagnosticLog.entries().joinToString { it.text },
+                DiagnosticLog.entries().any { it.text.startsWith("Covered $bank ") }
+            )
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun unlockProofAndOwnerPassphraseResetRetainNonNullRealHooks() {
+        UnlockProof.resetForTests()
+        OwnerPassphrase.resetForTests()
+        assertNotNull(UnlockProof.signer)
+        assertNotNull(OwnerPassphrase.record)
     }
 }

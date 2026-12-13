@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.diagnostics.EngineTrace
 import com.android.BioKey.core.security.AlsoLockedByAndroid
@@ -63,24 +64,20 @@ class ScreenReceiver private constructor() : BroadcastReceiver() {
                 // Off the main thread: right after a restart, this may be the first read of BioKey's storage.
                 val pending: PendingResult? = goAsync()
                 val app = context.applicationContext
-                Thread {
+                BioKeyExecutors.housekeeping.execute {
                     try {
                         // Each on its own: one failing mustn't skip the others (each is looked at
                         // again at the next unlock).
-                        listOf(
-                            { UnlockAttempts.onUserPresent(app) },
-                            { ProtectionAlerts.remindIfOff(app) },
-                            { BiometricEnrollment.checkSoon(app) },
-                            // What is kept 30 days goes from the phone then, not whenever it's next read.
-                            { AlsoLockedByAndroid.refresh(app) },
-                            { ReinstallMemory.prune(app) }
-                        ).forEach { step ->
-                            runCatching(step).onFailure { DiagnosticLog.log("Unlock check failed: ${it.javaClass.simpleName}") }
-                        }
+                        runCatching { UnlockAttempts.onUserPresent(app) }.onFailure { DiagnosticLog.log("Unlock check failed: ${it.javaClass.simpleName}") }
+                        runCatching { ProtectionAlerts.remindIfOff(app) }.onFailure { DiagnosticLog.log("Unlock check failed: ${it.javaClass.simpleName}") }
+                        runCatching { BiometricEnrollment.checkSoon(app) }.onFailure { DiagnosticLog.log("Unlock check failed: ${it.javaClass.simpleName}") }
+                        // What is kept 30 days goes from the phone then, not whenever it's next read.
+                        runCatching { AlsoLockedByAndroid.refresh(app) }.onFailure { DiagnosticLog.log("Unlock check failed: ${it.javaClass.simpleName}") }
+                        runCatching { ReinstallMemory.prune(app) }.onFailure { DiagnosticLog.log("Unlock check failed: ${it.javaClass.simpleName}") }
                     } finally {
                         pending?.finish()
                     }
-                }.start()
+                }
             }
         }
     }

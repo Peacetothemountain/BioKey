@@ -2,6 +2,120 @@
 
 BioKey’s releases, newest first. The version is the `versionName` in `app/build.gradle.kts`.
 
+## 2.0.4 (28 November 2026)
+
+Version code 25. Material 3 1.5.0 Expressive design update, Compose 1.13, and latest toolchain updates.
+
+- **Material 3 1.5.0 Expressive throughout.** Upgraded to Compose BOM `2026.12.00` (Compose
+  `1.13.1` + stable Material 3 `1.5.0`) with native segmented list rows (`SegmentedListItem`),
+  emphasized typography roles, morphing button/chip/icon-button shapes, thumb glyphs on switches,
+  rounded iconography, a vibrant multi-select floating toolbar, a scalloped status badge when
+  protection is on, wavy progress on setup and busy dialogs, a contained loading indicator, and
+  `LargeFlexibleTopAppBar` in Settings with section-tinted icon badges and a grouped offline privacy
+  footer.
+- **Live Material You, Android 17 QPR3 & Android 18 Beta 1 updates.** Dynamic colors now refresh
+  immediately when changing Custom Hues, intensity presets, or wallpaper without restarting BioKey,
+  system bar contrast updates on live automatic light/dark wallpaper switches, and dialogs tint
+  their backdrop scrim to the live Material You palette (`Window.setDimColor`). Added Android
+  Multisensory Design System (`MultisensoryManager`) semantic lock/unlock/toggle/pause/failure
+  haptics, direct system-pinned links to Android’s App lock settings
+  (`Settings.ACTION_APP_LOCK_SETTINGS`) from Settings and per-app options, full compatibility with
+  `com.android.internal.app.AppLockActivity` and 4+ app multi-window prompts, background service
+  soft memory limit readiness (prompt UI icon cache release in `onStop()`, `onTrimMemory()`, and
+  `MemoryBudgetManager` over-budget trimming), font-resilient lock cover buttons for customizable
+  system typefaces, debug `StrictMode` implicit URI grant checks, and Android 18 minor/preview SDK
+  & memory-limiter diagnostics.
+- **Compose 1.13 refinements.** Dialogs use native cross-window backdrop blur
+  (`DialogProperties.blurBehindRadius`) when enabled on supported devices, and the multi-select
+  toolbar uses `CapturedAnimatedVisibility` so dismissing it after an action no longer flashes
+  “0 selected”.
+- **Layout and usability fixes across screens:** rounded-rectangle text fields in profile,
+  passphrase and backup dialogs so floating labels never clip; stronger profile badge contrast;
+  clean line breaks without trailing dots on alert cards; tightened setup spacing so the auto-sort
+  note stays visible above the button; a pinned action bar on the lock-explanation sheet; a compact
+  clear button in search and soft edge fading on scrolling profile chips; keyboard-safe dialogs for
+  unlocked apps, security activity and the lock-screen camera prompt; and list animations that
+  follow Android’s “Remove animations” setting.
+- **Toolchain, Jetpack, and Android 18 readiness.** Updated Gradle (`9.9.3`), AGP (`9.5.3`),
+  Kotlin (`2.5.0`), Lifecycle (`2.11.1`), UIAutomator (`2.4.1`), Robolectric (`4.18.1`), Roborazzi
+  (`1.81.0`), migrated Compose UI tests to `junit4.v2`, cleaned up AGP 9.5/10.0 DSL deprecations
+  and lint hints, and audited BioKey against Android 18 Beta 1 (`37.2` / `3801`) behavior changes.
+- **Deep exploit hardening, reliability, RTL, and repository polish pass.**
+  - *Exploit & lock-engine hardening:* closed Android 15+ Private Space / invisible-profile package
+    provenance spoofing by failing `ForegroundRules.isWhoItSays()` closed on missing packages and
+    requiring `FLAG_SYSTEM` (plus explicit `<queries>` entries) for `SYSTEM_OVERLAYS`,
+    `SelfProtectionDetector` host packages, and device-credential screens; prevented
+    `accessibilityDataSensitive` window-title collision and sub-activity title bypasses (and masked
+    unfocused unreadable split-screen, PiP, and secondary-display windows via `lockedTitled`);
+    fixed compatibility-mode session-aging freeze behind full-screen system overlays; and cleaned
+    up `BioKeyAccessibilityService.onStopped()` delayed callbacks and teardown guards.
+  - *Lifecycle, ANR, RTL & UI polish:* fixed `LockThisAppTileService` keyguard-unlock cancellation,
+    removed unnecessary main-thread `fsync`s from non-hold `ProtectionGaps` writes, offloaded
+    `ProtectionCheckJob`, `PauseNotice.ResumeReceiver`, `BioKeyApplication` package updates,
+    `DiagnosticLog` startup file setup, and Settings snapshot/shortcut reads off the main thread,
+    fixed `<clinit>` hook initialization order in `UnlockProof` and `OwnerPassphrase`, fixed RTL
+    padding and unlock-button icon insets on `PassphraseEntryView` and `LockCoverView`, preserved
+    cached app cover metadata across bitmap trims, fixed `NewAppSuggestions` notification-channel
+    recreation, made `PauseProtectionDialog` scrollable, removed measure-phase sheet state writes,
+    fixed static-mode Setup header quiet-zone alignment, and updated `baseline-prof.txt`.
+  - *GitHub, CI, Pages & gantlet tooling:* updated pinned Actions (`setup-java@v6.3.0`,
+    `setup-gradle@v6.5.0`), added `:baselineprofile:compileNonMinifiedReleaseKotlin` to CI, expanded
+    docs-only `paths-ignore`, updated version references in `SECURITY.md`, `bug_report.yml`,
+    `README.md`, and `docs/RELEASING.md`, fixed GitHub Pages desktop contact grid, RTL CSS
+    properties, keyboard-scrollable screenshots, Open Graph tags, and Auto-sort docs, and hardened
+    `tools/device_gantlet.py`, `tools/emulator_gantlet.py`, and `tools/engine_cost.py`.
+- **Full-app integrity, security, tile, and UX hardening pass.**
+  - *Security & Android 18 polish:* hardened every `BioKeySheet` bottom sheet with
+    `ProtectDialogWindow`, anti-tapjacking `.rejectObscuredTouches()`, and Android 18
+    `Window.setDimColor` palette harmonization; destroyed derived `SecretKeySpec` instances right
+    after `VaultBackup` seal/open; updated `LockCoverView` for dynamic display density across
+    foldable switches, Android 18 system font weights (`Typeface.create(Typeface.DEFAULT, 500, false)`),
+    and live Custom Hues palette updates on persistent shields; moved the `MemoryBudgetManager`
+    listener off its dedicated `HandlerThread` onto the main looper (zero persistent `biokey-*`
+    threads) and added per-package icon cache invalidation on app updates.
+  - *Quick Settings & state reliability:* added `UsageWatchService.running` so the Protection tile
+    tracks compatibility-mode lifecycle live; fixed `LockThisAppTileService` tap/lookup races,
+    added an automatic 2-second flash reset, and moved PackageManager checks off the main thread;
+    fixed disabled-profile app switches on profile pages, scoped bulk selection actions strictly to
+    visible filtered apps, synced two-pane home baselines after backup restore and profile re-sort
+    via `SecurityVault.bulkMutationVersion`, fixed two-pane Back precedence, added an in-screen
+    Retry action on app-load failure, added regional `*fcu`/`*commcu` credit union recognition, and
+    completed alias expansion and `MOVED_LONGER_DELAY` auditing in profile re-sort.
+  - *Accessibility, RTL & motion polish:* added dialog heading semantics, RTL-aware `placeRelative`
+    dialog buttons and RTL-flipped profile-chip edge fades, decorative bullet semantics suppression
+    on held-action cards, deferred confirmation-gated switch haptics until confirmed, preserved
+    Settings sheet/dialog state across rotation, respected “Remove animations” in `SpringPressNode`
+    and `PredictiveBackPage` (and disabled pane-shrinking in tablet two-pane mode), and offloaded
+    `DiagnosticLogScreen` package label resolution onto `Dispatchers.IO`.
+- **End-to-end performance, battery, memory, and size optimization pass.** Enabled R8 optimized
+  resource shrinking, English-only resource packaging, metadata stripping, and an expanded ART
+  baseline profile covering every hot lock-trigger, cover, security, and Compose path. Eliminated
+  120 Hz shader/path/drawable reallocations on lock covers and brand marks, deferred passphrase UI
+  inflation until opened, cached screensaver/freeform/biometric/installer queries and removed
+  redundant IPCs and steady-state fsyncs, fixed a potential AB-BA lock-order inversion in
+  `UnlockAttempts.markSeen()`, deduplicated compatibility-mode overlap reads on the worker thread
+  with idle cadence throttling and exponential screen-off lock-check backoff, split `AppInfoCache`
+  into lightweight metadata plus a bounded 12 MB LRU bitmap cache trimmed under memory pressure,
+  consolidated 17 background executors onto auto-retiring daemon lanes, and eliminated hot Compose
+  scroll recompositions across home, cards, settings, setup, and profile sheets.
+- **Smarter, precision-first automated app organization.** Rebuilt `AppClassifier` so everyday
+  utilities (`Calculator`, `Clock`, `Camera`, `Calendar`, `Recorder`, `Translate`, fitness trackers,
+  photo editors, games, and generic `CATEGORY_PRODUCTIVITY` / `CATEGORY_IMAGE` apps) are never
+  auto-locked into Work or Personal. Expanded Finance coverage with 260+ curated package IDs and
+  prefixes (major banks, credit unions, wallets, brokerages, tax/accounting like QuickBooks and Xero,
+  and crypto exchanges/wallets), routed password managers, 2FA authenticators, and personal email to
+  Personal instead of Work, and added a **Re-sort built-in profiles** cleanup tool with a live
+  preview dialog in Settings that fixes misplaced apps and unlocks utilities while leaving custom
+  profiles and manual locks untouched.
+
+## 2.0.3 (20 November 2026)
+
+Version code 24. Dialog layout fix on 2.0.2.
+
+- **Dialogs with a text field stay still with the keyboard up.** Passphrase, backup password and
+  profile dialogs now use a fixed full-screen window instead of a floating wrap-content window, so
+  they no longer shake or jump on large displays and custom display sizes when the keyboard is open.
+
 ## 2.0.2 (19 November 2026)
 
 Version code 23. Fixes and tidying on 2.0.1.

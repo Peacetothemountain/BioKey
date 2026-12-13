@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import androidx.core.graphics.withScale
+import androidx.core.graphics.withTranslation
 import com.android.BioKey.ui.theme.animationsEnabled
 import kotlin.math.cos
 
@@ -38,15 +39,19 @@ internal class CoverBackdrop(context: Context) : View(context) {
     }
 
     private val density = resources.displayMetrics.density
-    /** Re-read whenever the cover shows: the overlay's cover lives as long as its engine. */
-    private var animate = animationsEnabled(context)
+    /** Re-read when the cover becomes visible: the overlay's cover lives as long as its engine. */
+    private var animate = false
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+    }
     private val discPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private var primary = Color.GRAY
     private var accent = Color.GRAY
+    private var shaderAccent: Int? = null
     private var appColor: Int? = null
 
     /** Centre and radius of the icon the glow and ring surround (view coordinates); none if radius 0. */
@@ -59,12 +64,12 @@ internal class CoverBackdrop(context: Context) : View(context) {
     init {
         // A slow breath needs no more than a low frame rate, so the display can drop to one while
         // the prompt waits. Both covers ask the same, so they still draw the same frame.
-        if (Build.VERSION.SDK_INT >= 35) setRequestedFrameRate(REQUESTED_FRAME_RATE_CATEGORY_LOW)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) setRequestedFrameRate(REQUESTED_FRAME_RATE_CATEGORY_LOW)
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        animate = animationsEnabled(context)
+    override fun onDetachedFromWindow() {
+        removeCallbacks(breathe)
+        super.onDetachedFromWindow()
     }
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
@@ -72,13 +77,15 @@ internal class CoverBackdrop(context: Context) : View(context) {
         if (isVisible) {
             animate = animationsEnabled(context)
             invalidate()
+        } else {
+            removeCallbacks(breathe)
         }
     }
 
     /** [primary] lights apps whose icons have no colour of their own; [disc] sits behind the icon. */
     fun setColors(primary: Int, disc: Int) {
         this.primary = primary
-        discPaint.color = disc
+        discPaint.color = withAlpha(disc, 0.42f)
         accent = appColor ?: primary
         rebuildGlow()
         invalidate()
@@ -110,7 +117,7 @@ internal class CoverBackdrop(context: Context) : View(context) {
         focusY = y
         focusRadius = radius
         glowRadius = reach
-        rebuildGlow()
+        ensureGlowShader()
         invalidate()
     }
 
@@ -118,10 +125,20 @@ internal class CoverBackdrop(context: Context) : View(context) {
     private fun edgeRoom(x: Float, y: Float): Float =
         if (width <= 0 || height <= 0) Float.MAX_VALUE else minOf(x, y, width - x, height - y)
 
+    private fun ensureGlowShader() {
+        if (focusRadius <= 0f || shaderAccent == accent) return
+        rebuildGlow()
+    }
+
     private fun rebuildGlow() {
-        if (focusRadius <= 0f) return
+        if (focusRadius <= 0f) {
+            shaderAccent = null
+            return
+        }
+        shaderAccent = accent
+        // Unit-radius shader drawn with canvas translation/scale: zero allocations when focus moves at 120Hz.
         glowPaint.shader = RadialGradient(
-            focusX, focusY, glowRadius,
+            0f, 0f, 1f,
             intArrayOf(withAlpha(accent, 0.24f), withAlpha(accent, 0.09f), Color.TRANSPARENT),
             floatArrayOf(0.3f, 0.65f, 1f),
             Shader.TileMode.CLAMP
@@ -130,17 +147,20 @@ internal class CoverBackdrop(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         if (focusRadius <= 0f) return
+        ensureGlowShader()
         val breath = if (animate) ((1 - cos(2 * Math.PI * SystemClock.uptimeMillis() / BREATH_MS)) / 2).toFloat() else 0.5f
         val scale = 0.97f + 0.06f * breath
         glowPaint.alpha = (255 * (0.8f + 0.2f * breath)).toInt()
-        canvas.withScale(scale, scale, focusX, focusY) {
-            drawCircle(focusX, focusY, glowRadius, glowPaint)
+        val scaledRadius = glowRadius * scale
+        canvas.withTranslation(focusX, focusY) {
+            withScale(scaledRadius, scaledRadius) {
+                drawCircle(0f, 0f, 1f, glowPaint)
+            }
         }
 
         val ringRadius = focusRadius + RING_GAP_DP * density
         canvas.drawCircle(focusX, focusY, ringRadius, discPaint)
-        ringPaint.strokeWidth = 2f * density
-        ringPaint.color = withAlpha(accent, 0.38f + 0.14f * breath)
+        ringPaint.color = withAlpha(accent, 0.45f + 0.16f * breath)
         canvas.drawCircle(focusX, focusY, ringRadius, ringPaint)
 
         // About 15 frames a second, not one per display refresh (60-120 Hz) for as long as the

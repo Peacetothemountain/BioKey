@@ -10,6 +10,7 @@ import com.android.BioKey.R
 import com.android.BioKey.core.security.ProtectionEngine
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.feature.lock.BioKeyAccessibilityService
+import com.android.BioKey.feature.lock.UsageWatchService
 import com.android.BioKey.feature.main.MainActivity
 import com.android.BioKey.feature.main.pauseEndTime
 import kotlinx.coroutines.CoroutineScope
@@ -76,9 +77,15 @@ class BioKeyTileService : TileService() {
         super.onStartListening()
         listening?.cancel()
         listening = CoroutineScope(Dispatchers.Main.immediate).launch {
-            // The accessibility service connecting or stopping changes the answer too, as does a
+            // Either engine connecting or stopping changes the answer too, as does a
             // pause's end time (a pause made longer, or ending).
-            combine(vault.setupCompletedFlow, vault.globalLockEnabledFlow, vault.pausedUntilFlow, BioKeyAccessibilityService.running) { setupCompleted, enabled, _, _ ->
+            combine(
+                vault.setupCompletedFlow,
+                vault.globalLockEnabledFlow,
+                vault.pausedUntilFlow,
+                BioKeyAccessibilityService.running,
+                UsageWatchService.running
+            ) { setupCompleted, enabled, _, _, _ ->
                 setupCompleted to enabled
             }.collect { (setupCompleted, enabled) ->
                 render(status(setupCompleted, enabled, isEngineRunning()))

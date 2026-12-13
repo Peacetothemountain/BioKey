@@ -17,7 +17,6 @@ import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.diagnostics.logDuration
 import java.util.UUID
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import com.android.BioKey.core.bestEffort
 
 /**
  * BioKey's persistent configuration: which apps are locked, profiles, re-lock delays, pause
@@ -153,7 +153,7 @@ class SecurityVault private constructor(private val context: Context) {
     }
 
     private val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "BioKeyVault").apply { isDaemon = true } }
+    private val io = com.android.BioKey.core.BioKeyExecutors.singleLane("BioKeyVault")
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val lock = Any()
 
@@ -202,6 +202,10 @@ class SecurityVault private constructor(private val context: Context) {
      * keyguard too.
      */
     val keyguardCameraFlow: StateFlow<Boolean> = _keyguardCameraFlow.asStateFlow()
+
+    private val _bulkMutationVersion = MutableStateFlow(0)
+    /** Bumped after bulk vault mutations (backup restore, built-in profile re-sort) so screens refresh snapshot baselines. */
+    val bulkMutationVersion: StateFlow<Int> = _bulkMutationVersion.asStateFlow()
 
     /** Apps the owner took out of a profile by hand, which auto-sort must leave alone. Written under [lock]. */
     @Volatile private var autoSortExcluded: Set<String> = emptySet()
@@ -505,6 +509,7 @@ class SecurityVault private constructor(private val context: Context) {
             _autoSortProfilesFlow.value = state.optBoolean("autoSort", true)
             // Older backups don't say: what's set on this phone stays.
             _keyguardCameraFlow.value = state.optBoolean("keyguardCamera", _keyguardCameraFlow.value)
+            _bulkMutationVersion.value = _bulkMutationVersion.value + 1
         }
         // As its own switch would.
         if (!selfProtection) LockStateTracker.clearSelfProtection()
@@ -520,7 +525,7 @@ class SecurityVault private constructor(private val context: Context) {
             DiagnosticLog.setEnabled(context, state.optBoolean("diagnosticLog"))
         }
         // "Restored" only once it's on disk (a restore already runs off the main thread).
-        runCatching { saved.get() }
+        bestEffort { saved.get() }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -577,6 +582,98 @@ class SecurityVault private constructor(private val context: Context) {
             assigned += aliases
         }
         return placements
+    }
+
+    /**
+     * Preview of what re-sorting built-in profiles ([planProfileResort]) would change:
+     * - [moves]: apps inside a built-in profile whose category belongs to another built-in profile (`pkg -> targetProfileId`).
+     * - [removals]: apps inside a built-in profile that the classifier says are everyday utilities/general apps.
+     * - [additions]: apps outside any profile (and not manually excluded) that auto-sort would now file (`pkg -> targetProfileId`).
+     *
+     * Custom profiles and standalone manually locked apps are never touched.
+     */
+    data class ProfileResortPlan(
+        val moves: List<Pair<String, String>>,
+        val removals: Set<String>,
+        val additions: List<Pair<String, String>>
+    ) {
+        val isEmpty: Boolean get() = moves.isEmpty() && removals.isEmpty() && additions.isEmpty()
+        val totalChanges: Int get() = moves.size + removals.size + additions.size
+    }
+
+    /** Computes a non-destructive preview of how [apps] should be re-organized across built-in profiles. */
+    fun planProfileResort(apps: List<Pair<String, AppCategory>>): ProfileResortPlan = synchronized(lock) {
+        val profiles = _profilesFlow.value
+        val selected = _selectedAppsFlow.value
+        val presetIds = profiles.filter { it.id in SecurityProfile.PRESET_IDS }.mapTo(HashSet()) { it.id }
+        val offIds = profiles.filterNot { it.enabled }.mapTo(HashSet()) { it.id }
+        val excluded = autoSortExcluded
+        val autoSortOn = _autoSortProfilesFlow.value
+        val seen = HashSet<String>()
+        val moves = ArrayList<Pair<String, String>>()
+        val removals = LinkedHashSet<String>()
+        val additions = ArrayList<Pair<String, String>>()
+        for ((pkg, category) in apps) {
+            if (pkg == context.packageName) continue
+            val aliases = PasswordManager.aliasesOf(pkg)
+            if (aliases.any { !seen.add(it) }) continue
+            val current = profiles.firstOrNull { p -> aliases.any { it in p.packages } }
+            val desired = AppClassifier.presetProfileFor(category)?.takeIf { it in presetIds }
+            if (current != null) {
+                // Leave user-created custom profiles completely untouched.
+                if (current.id !in SecurityProfile.PRESET_IDS) continue
+                if (desired == current.id) continue
+                if (desired != null) {
+                    moves += pkg to desired
+                } else {
+                    removals += pkg
+                }
+            } else if (autoSortOn && desired != null && aliases.none { it in excluded }) {
+                if (desired in offIds && aliases.any { it in selected }) continue
+                additions += pkg to desired
+            }
+        }
+        ProfileResortPlan(moves, removals, additions)
+    }
+
+    /** True if applying [plan] would unlock any currently locked app (requires owner confirmation). */
+    fun unlocksAny(plan: ProfileResortPlan): Boolean = synchronized(lock) {
+        val locked = _lockedAppsFlow.value
+        if (plan.removals.any { pkg -> PasswordManager.aliasesOf(pkg).any { it in locked } }) return true
+        val offIds = _profilesFlow.value.filterNot { it.enabled }.mapTo(HashSet()) { it.id }
+        return plan.moves.any { (pkg, target) -> target in offIds && PasswordManager.aliasesOf(pkg).any { it in locked } }
+    }
+
+    /** Applies [plan] atomically in a single vault mutation: moves misclassified apps, removes utilities, and files newly recognized apps. */
+    fun applyProfileResort(plan: ProfileResortPlan) {
+        if (plan.isEmpty) return
+        mutate { selected, profiles ->
+            val profileIds = profiles.mapTo(HashSet()) { it.id }
+            for (pkg in plan.removals) {
+                val targets = PasswordManager.aliasesOf(pkg)
+                profiles.removePackages(targets)
+                selected -= targets
+                autoSortExcluded = autoSortExcluded - targets
+            }
+            for ((pkg, targetId) in plan.moves) {
+                if (targetId !in profileIds) continue
+                val targets = PasswordManager.aliasesOf(pkg)
+                val wasSelected = targets.any { it in selected }
+                profiles.removePackages(targets)
+                profiles.update(targetId) { it.copy(packages = it.packages + targets) }
+                if (wasSelected) selected += targets
+                autoSortExcluded = autoSortExcluded - targets
+            }
+            for ((pkg, targetId) in plan.additions) {
+                if (targetId !in profileIds) continue
+                val targets = PasswordManager.aliasesOf(pkg)
+                profiles.removePackages(targets)
+                profiles.update(targetId) { it.copy(packages = it.packages + targets) }
+                selected += targets
+                autoSortExcluded = autoSortExcluded - targets
+            }
+            _bulkMutationVersion.value = _bulkMutationVersion.value + 1
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -643,7 +740,7 @@ class SecurityVault private constructor(private val context: Context) {
             _setupCompletedFlow.value = completed
             persist()
         }
-        runCatching { saved.get() }
+        bestEffort { saved.get() }
         // Arms biometric-change watching at once, even on a PIN-only phone where setup made no key.
         if (completed) BiometricEnrollment.checkSoon(context)
     }

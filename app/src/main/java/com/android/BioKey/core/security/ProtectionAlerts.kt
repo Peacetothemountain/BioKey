@@ -13,6 +13,7 @@ import androidx.core.content.edit
 import com.android.BioKey.R
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.bestEffort
 
 /**
  * High-priority alerts for when BioKey's protection stops working.
@@ -95,7 +96,7 @@ object ProtectionAlerts {
 
     private fun retireHiddenNotificationStandIns(nm: NotificationManager) {
         if (nm.getNotificationChannel(RETIRED_STAND_IN_CHANNEL) == null) return
-        runCatching {
+        bestEffort {
             for (n in nm.activeNotifications) if (n.notification.channelId == RETIRED_STAND_IN_CHANNEL) nm.cancel(n.tag, n.id)
             nm.deleteNotificationChannel(RETIRED_STAND_IN_CHANNEL)
         }

@@ -1,8 +1,13 @@
 package com.android.BioKey.ui.theme
 
+import android.os.Build
+import android.view.WindowManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -11,37 +16,40 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialogDefaults
-import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.SheetState
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.ripple
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,11 +62,9 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.foundation.gestures.BringIntoViewSpec
-import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
-import kotlin.math.roundToInt
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
@@ -66,23 +72,37 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.isCrossWindowBlurEnabled
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import com.android.BioKey.R
 import com.android.BioKey.ui.security.ProtectDialogWindow
 import com.android.BioKey.ui.security.rejectObscuredTouches
+import kotlin.math.roundToInt
+import com.android.BioKey.core.bestEffort
 
 /** How deep the dark theme's scrim is behind a sheet (Material's is 32%). */
 private const val DarkScrimAlpha = 0.6f
@@ -107,31 +127,60 @@ private val HandleIndication = ripple(bounded = false, radius = 24.dp)
  * ([ColorScheme.surfaceContainerHigh]) over a deeper scrim, and the groups of rows on it a step
  * higher still ([LocalGroupColor]), for every sheet alike.
  */
+/**
+ * Material 3 1.5.0 bottom sheet state that opens straight to [SheetValue.Expanded] (no half-open
+ * stop hiding a sheet's main action).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun rememberExpandedSheetState(): SheetState =
+    rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded))
+
+private fun harmonizedDimTintArgb(colors: ColorScheme, dark: Boolean): Int = lerp(
+    colors.scrim,
+    if (dark) colors.surfaceContainerLowest else colors.primaryContainer,
+    if (dark) 0.45f else 0.14f
+).copy(alpha = 1f).toArgb()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BioKeySheet(
     onDismissRequest: () -> Unit,
-    sheetState: SheetState = rememberModalBottomSheetState(),
+    sheetState: SheetState = rememberExpandedSheetState(),
     content: @Composable ColumnScope.() -> Unit
 ) {
     val indication = LocalIndication.current
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
+    val dimTintArgb = remember(colors, dark) { harmonizedDimTintArgb(colors, dark) }
     CompositionLocalProvider(LocalIndication provides HandleIndication) {
         ModalBottomSheet(
             onDismissRequest = onDismissRequest,
             sheetState = sheetState,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             containerColor = if (dark) colors.surfaceContainerHigh else BottomSheetDefaults.ContainerColor,
             scrimColor = if (dark) colors.scrim.copy(alpha = DarkScrimAlpha) else BottomSheetDefaults.ScrimColor,
             // The bottom (navigation bar, keyboard) and sides only: the top is kept clear below.
             contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal) }
         ) {
+            ProtectDialogWindow()
+            val view = LocalView.current
+            DisposableEffect(view, dimTintArgb) {
+                (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+                        Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2
+                    ) {
+                        bestEffort { window.setDimColor(android.graphics.Color.pack(dimTintArgb)) }
+                    }
+                }
+                onDispose { }
+            }
             CompositionLocalProvider(
                 LocalIndication provides indication,
                 LocalGroupColor provides if (dark) colors.surfaceContainerHighest else Color.Unspecified
             ) {
                 val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                BoxWithConstraints(Modifier.fillMaxWidth().rejectObscuredTouches()) {
                     // What's left under the drag handle, less the status bar's height: the sheet's
                     // top then never reaches above the status bar's bottom edge.
                     val cap = if (constraints.hasBoundedHeight) Modifier.heightIn(max = (maxHeight - statusBar).coerceAtLeast(0.dp)) else Modifier
@@ -145,13 +194,15 @@ fun BioKeySheet(
 /**
  * For a dialog with a text field in it. Android no longer shrinks a dialog's window for the
  * keyboard (apps draw edge to edge from Android 15), so a tall dialog would keep its buttons
- * under the keyboard. With these, the dialog is told about the keyboard itself and takes only the
- * room above it ([aboveKeyboard]). [KeyboardSafeDialog] uses both.
+ * under the keyboard. A floating `WRAP_CONTENT` window that pads itself for the keyboard also
+ * oscillates with `Gravity.CENTER` and `ViewRootImpl`'s dialog width pass as the keyboard and
+ * dialog compete for vertical room, so [KeyboardSafeDialog] keeps a fixed full-screen window and
+ * sizes and centres its card inside [aboveKeyboard] instead.
  */
-val KeyboardAwareDialog = DialogProperties(decorFitsSystemWindows = false)
+val KeyboardAwareDialog = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
 
-/** Clear of the status and navigation bars and of the keyboard, with a little air between: with [KeyboardAwareDialog]. */
-fun Modifier.aboveKeyboard(): Modifier = systemBarsPadding().imePadding().padding(vertical = 16.dp)
+/** Clear of the status and navigation bars, display cutouts and keyboard, with a little air between: with [KeyboardAwareDialog]. */
+fun Modifier.aboveKeyboard(): Modifier = safeDrawingPadding().padding(vertical = 16.dp)
 
 /**
  * The one set of spaces between a dialog's parts, the same in every dialog ([KeyboardSafeDialog]
@@ -171,6 +222,12 @@ object DialogSpacing {
     /** Between a field and the line of help or error under it, as Material's own supporting text. */
     val FieldLine = 4.dp
 }
+
+/** Material's dialog width bounds and outer screen margin. */
+private val DialogMinWidth = 280.dp
+private val DialogPreferredMinWidth = 320.dp
+private val DialogMaxWidth = 560.dp
+private val DialogHorizontalMargin = 24.dp
 
 /** Material's dialog padding, and the smaller one for a window too short for it (landscape with the keyboard up). */
 private val DialogPadding = 24.dp
@@ -208,7 +265,6 @@ const val DialogScrollTag = "dialog_scroll"
  * It sits above the keyboard ([KeyboardAwareDialog], [aboveKeyboard]), its window protected as the
  * app's ([ProtectDialogWindow]), and refuses touches through another app's window over it.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KeyboardSafeDialog(
     onDismissRequest: () -> Unit,
@@ -220,14 +276,89 @@ fun KeyboardSafeDialog(
     startButton: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    BasicAlertDialog(onDismissRequest = onDismissRequest, modifier = Modifier.aboveKeyboard(), properties = KeyboardAwareDialog) {
+    val currentOnDismiss by rememberUpdatedState(onDismissRequest)
+    val dialogPaneTitle = stringResource(R.string.common_dialog)
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.surface.luminance() < 0.5f
+    val dimTintArgb = remember(colors, dark) { harmonizedDimTintArgb(colors, dark) }
+    val blurBehind = LocalWindowInfo.current.isCrossWindowBlurEnabled && animationsEnabled()
+    val dialogProperties = remember(blurBehind) {
+        if (blurBehind) {
+            DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+                blurBehindRadius = 16.dp
+            )
+        } else {
+            KeyboardAwareDialog
+        }
+    }
+    Dialog(onDismissRequest = onDismissRequest, properties = dialogProperties) {
         ProtectDialogWindow()
-        KeyboardSafeDialogLayout(confirmButton, dismissButton, icon, title, busy, startButton, content)
+        val view = LocalView.current
+        // Pin the dialog window to full screen from its first frame so WindowManager never
+        // re-measures or re-centres a WRAP_CONTENT window when the keyboard or content height changes.
+        // On Android 17 QPR3 (37.2) and Android 18+, tint the system dim scrim to harmonize with
+        // the live Material You palette (including Custom Hues).
+        DisposableEffect(view, dimTintArgb) {
+            (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                window.setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+                    Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2
+                ) {
+                    bestEffort { window.setDimColor(android.graphics.Color.pack(dimTintArgb)) }
+                }
+            }
+            onDispose { }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .rejectObscuredTouches(),
+            contentAlignment = Alignment.Center
+        ) {
+            // Outside-tap dismissal on the dimmed scrim behind the card, without adding a
+            // TalkBack clickable target over the whole screen.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures { currentOnDismiss() }
+                    }
+            )
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .aboveKeyboard(),
+                contentAlignment = Alignment.Center
+            ) {
+                val sideMargin = ((maxWidth - DialogPreferredMinWidth) / 2).coerceIn(0.dp, DialogHorizontalMargin)
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = sideMargin)
+                        .widthIn(min = DialogMinWidth, max = DialogMaxWidth)
+                        // Stop taps on the card's non-interactive areas from passing through to
+                        // the scrim behind it, while leaving all child gestures untouched.
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) awaitPointerEvent()
+                            }
+                        }
+                        .semantics { paneTitle = dialogPaneTitle },
+                    propagateMinConstraints = true
+                ) {
+                    KeyboardSafeDialogLayout(confirmButton, dismissButton, icon, title, busy, startButton, content)
+                }
+            }
+        }
     }
 }
 
 /** [KeyboardSafeDialog]'s surface and layout, without the window: on its own for tests. */
-@OptIn(ExperimentalFoundationApi::class) // The scrolling's bring-into-view rule.
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3ExpressiveApi::class) // Bring-into-view + M3 Expressive typography/wavy progress.
 @Composable
 fun KeyboardSafeDialogLayout(
     confirmButton: @Composable () -> Unit,
@@ -263,10 +394,22 @@ fun KeyboardSafeDialogLayout(
             // icon's foot showing in the padding at the dialog's top: a sliver.)
             val iconBlock: () -> Int = remember { { if (iconHeight == 0) 0 else iconHeight + padPx } }
             // The room [iconWhole] added at the foot, as last laid out: nothing to scroll to, so no
-            // sign of more below for it.
-            val footRoom = remember { mutableIntStateOf(0) }
-            val iconWhole = remember(scroll) { Modifier.iconWhole(scroll, iconBlock, footRoom) }
-            val moreBelow = { scroll.value < scroll.maxValue - footRoom.intValue }
+            // sign of more below for it. Held in an IntArray so measure never mutates Snapshot state.
+            val footRoom = remember { IntArray(1) }
+            // The viewport's bounded height in the current layout pass (recorded right outside
+            // verticalScroll, before it loosens maxHeight to Infinity), so [iconWhole] never lags
+            // a frame behind a resize or keyboard change on scroll.viewportSize.
+            val viewportHeight = remember { IntArray(1) }
+            val recordViewport = remember {
+                Modifier.layout { measurable, constraints ->
+                    viewportHeight[0] = if (constraints.hasBoundedHeight) constraints.maxHeight else 0
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+                }
+            }
+            val iconWhole = remember { Modifier.iconWhole(viewportHeight, iconBlock, footRoom) }
+            val moreBelow = remember(scroll) { { scroll.value < scroll.maxValue - footRoom[0] } }
+            val dividerColor = MaterialTheme.colorScheme.outlineVariant
             // The dialog's own scrolling (keeping a field in view) never stops part of the way into
             // the icon, cut by the top edge: where it would, it goes on until the icon is out of
             // sight. What's below the title only moves up by less than the icon's height, so a field
@@ -313,7 +456,8 @@ fun KeyboardSafeDialogLayout(
                     CompositionLocalProvider(LocalBringIntoViewSpec provides iconSpec) {
                     Column(
                         Modifier
-                            .fadingEdges(scroll, FadeLength, moreBelow)
+                            .fadingEdges(scroll, FadeLength, moreBelow, bottomDividerColor = dividerColor)
+                            .then(recordViewport)
                             .verticalScroll(scroll)
                             .testTag(DialogScrollTag)
                             .then(iconWhole)
@@ -332,9 +476,9 @@ fun KeyboardSafeDialogLayout(
                         }
                         if (title != null) {
                             CompositionLocalProvider(LocalContentColor provides AlertDialogDefaults.titleContentColor) {
-                                ProvideTextStyle(MaterialTheme.typography.headlineSmall) {
+                                ProvideTextStyle(MaterialTheme.typography.headlineSmallEmphasized) {
                                     Box(
-                                        Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                                        Modifier.fillMaxWidth().padding(bottom = 16.dp).semantics { heading() },
                                         contentAlignment = if (icon != null) Alignment.Center else Alignment.CenterStart
                                     ) { title() }
                                 }
@@ -347,19 +491,17 @@ fun KeyboardSafeDialogLayout(
                         }
                     }
                     }
-                    // More below: a divider at the viewport's foot too (with the buttons scrolling,
-                    // the field kept in view can fill it, its line empty, so the fade alone may not show).
-                    if (moreBelow()) {
-                        HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = MaterialTheme.colorScheme.outlineVariant)
-                    }
                     if (busy) {
-                        LinearProgressIndicator(
-                            Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .padding(horizontal = pad)
-                                .padding(bottom = (pad - 4.dp) / 2)
-                        )
+                        val busyModifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = pad)
+                            .padding(bottom = (pad - 10.dp).coerceAtLeast(4.dp) / 2)
+                        if (animationsEnabled()) {
+                            LinearWavyProgressIndicator(modifier = busyModifier)
+                        } else {
+                            LinearWavyProgressIndicator(progress = { 0.5f }, modifier = busyModifier, waveSpeed = 0.dp)
+                        }
                     }
                 }
                 if (pinned) buttons(Modifier.padding(start = pad, end = pad, bottom = pad))
@@ -409,9 +551,9 @@ private fun DialogButtons(
                 if (sideBySide) {
                     val height = maxOf(c.height, d?.height ?: 0, st?.height ?: 0)
                     layout(width, height) {
-                        c.place(width - c.width, (height - c.height) / 2)
-                        if (d != null) d.place(width - c.width - gap - d.width, (height - d.height) / 2)
-                        st?.place(0, (height - st.height) / 2)
+                        c.placeRelative(width - c.width, (height - c.height) / 2)
+                        if (d != null) d.placeRelative(width - c.width - gap - d.width, (height - d.height) / 2)
+                        st?.placeRelative(0, (height - st.height) / 2)
                     }
                 } else {
                     // Stacked: the main action on top, then the other, then the one at the start
@@ -420,13 +562,13 @@ private fun DialogButtons(
                     val startGap = ButtonGap.roundToPx()
                     val height = c.height + (d?.let { stackGap + it.height } ?: 0) + (st?.let { startGap + it.height } ?: 0)
                     layout(width, height) {
-                        c.place(width - c.width, 0)
+                        c.placeRelative(width - c.width, 0)
                         var y = c.height
                         if (d != null) {
-                            d.place(width - d.width, y + stackGap)
+                            d.placeRelative(width - d.width, y + stackGap)
                             y += stackGap + d.height
                         }
-                        st?.place(width - st.width, y + startGap)
+                        st?.placeRelative(width - st.width, y + startGap)
                     }
                 }
             }
@@ -471,15 +613,19 @@ internal fun iconRest(offset: Int, iconBlock: Int, max: Int): Int = when {
 internal fun iconRoom(overflow: Int, iconBlock: Int): Int = if (overflow in 1 until iconBlock) iconBlock - overflow else 0
 
 /**
- * The scrolling content with [iconRoom] added at its foot. The room it's given is [scroll]'s
- * viewport as last measured: while the content is taller than its room that's the room itself,
- * which the added foot doesn't change.
+ * The scrolling content with [iconRoom] added at its foot. The room it's given is the viewport's
+ * bounded height from the current layout pass ([viewportHeight]): while the content is taller than
+ * its room that's the room itself, which the added foot doesn't change.
  */
-private fun Modifier.iconWhole(scroll: ScrollState, iconBlock: () -> Int, footRoom: androidx.compose.runtime.MutableIntState): Modifier = layout { measurable, constraints ->
+private fun Modifier.iconWhole(
+    viewportHeight: IntArray,
+    iconBlock: () -> Int,
+    footRoom: IntArray
+): Modifier = layout { measurable, constraints ->
     val placeable = measurable.measure(constraints)
-    val room = scroll.viewportSize
+    val room = viewportHeight[0]
     val extra = if (room <= 0) 0 else iconRoom(placeable.height - room, iconBlock())
-    if (footRoom.intValue != extra) footRoom.intValue = extra
+    footRoom[0] = extra
     layout(placeable.width, placeable.height + extra) { placeable.place(0, 0) }
 }
 
@@ -490,25 +636,37 @@ private fun Modifier.iconWhole(scroll: ScrollState, iconBlock: () -> Int, footRo
 internal fun dialogButtonsFit(widths: List<Int>, gap: Int, width: Int): Boolean =
     widths.sum() + gap * (widths.size - 1).coerceAtLeast(0) <= width
 
-/** Fades the content out at an edge it can still be scrolled past: a sign there's more that way. */
-private fun Modifier.fadingEdges(scroll: ScrollState, length: Dp, moreBelow: () -> Boolean = { scroll.canScrollForward }): Modifier =
-    graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithContent {
-        drawContent()
+/**
+ * Fades the content out at an edge it can still be scrolled past, and optionally draws a 1-dp
+ * divider at the bottom edge in the draw phase (avoiding measure-phase Snapshot writes).
+ */
+private fun Modifier.fadingEdges(
+    scroll: ScrollState,
+    length: Dp,
+    moreBelow: () -> Boolean = { scroll.canScrollForward },
+    bottomDividerColor: Color = Color.Unspecified
+): Modifier =
+    graphicsLayer {
+        compositingStrategy = if (scroll.canScrollBackward || moreBelow()) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+    }.drawWithCache {
         val px = length.toPx().coerceAtMost(size.height / 3f)
-        if (scroll.canScrollBackward) {
-            drawRect(
-                Brush.verticalGradient(0f to Color.Transparent, 1f to Color.Black, startY = 0f, endY = px),
-                size = Size(size.width, px),
-                blendMode = BlendMode.DstIn
-            )
-        }
-        if (moreBelow()) {
-            drawRect(
-                Brush.verticalGradient(0f to Color.Black, 1f to Color.Transparent, startY = size.height - px, endY = size.height),
-                topLeft = Offset(0f, size.height - px),
-                size = Size(size.width, px),
-                blendMode = BlendMode.DstIn
-            )
+        val dividerPx = 1.dp.toPx()
+        val topBrush = Brush.verticalGradient(0f to Color.Transparent, 1f to Color.Black, startY = 0f, endY = px)
+        val bottomBrush = Brush.verticalGradient(0f to Color.Black, 1f to Color.Transparent, startY = size.height - px, endY = size.height)
+        onDrawWithContent {
+            drawContent()
+            val showBelow = moreBelow()
+            if (px > 0f) {
+                if (scroll.canScrollBackward) {
+                    drawRect(topBrush, size = Size(size.width, px), blendMode = BlendMode.DstIn)
+                }
+                if (showBelow) {
+                    drawRect(bottomBrush, topLeft = Offset(0f, size.height - px), size = Size(size.width, px), blendMode = BlendMode.DstIn)
+                }
+            }
+            if (showBelow && bottomDividerColor != Color.Unspecified) {
+                drawRect(bottomDividerColor, topLeft = Offset(0f, size.height - dividerPx), size = Size(size.width, dividerPx))
+            }
         }
     }
 

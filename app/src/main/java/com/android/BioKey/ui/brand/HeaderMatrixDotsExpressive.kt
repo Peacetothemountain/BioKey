@@ -1,6 +1,7 @@
 package com.android.BioKey.ui.brand
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -77,6 +78,13 @@ private class Field(capacity: Int) {
     val phase = FloatArray(capacity)
     /** 1 = near layer (bigger, brighter, faster, linked), 0 = far layer. */
     val near = BooleanArray(capacity)
+    /** Per-frame cached particle visibility so the O(N^2) link pass doesn't recompute sqrt per edge. */
+    val vis = FloatArray(capacity)
+    /** Reusable flat inflated quiet-zone bounds (zero per-frame List/Rect allocations). */
+    val qLeft = FloatArray(8)
+    val qTop = FloatArray(8)
+    val qRight = FloatArray(8)
+    val qBottom = FloatArray(8)
     var seeded = false
     var startNanos = 0L
     var lastNanos = 0L
@@ -140,7 +148,9 @@ fun HeaderMatrixDotsExpressive(
     modifier: Modifier = Modifier,
     animated: Boolean = true,
     /** Where the field thins out: the logo, and the labelled controls, so no link cuts through them. Read while drawing. */
-    quiet: () -> List<Rect> = { emptyList() }
+    quiet: () -> List<Rect> = { emptyList() },
+    /** Optional redraw trigger read only when animations are disabled so scrolled quiet zones stay aligned. */
+    quietTick: () -> Int = { 0 }
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val tertiary = MaterialTheme.colorScheme.tertiary
@@ -171,13 +181,15 @@ fun HeaderMatrixDotsExpressive(
         }
     }
 
-    Canvas(modifier = modifier.graphicsLayer()) {
-        drawRect(wash)
+    Canvas(modifier = modifier.background(wash).graphicsLayer()) {
         val w = size.width
         val h = size.height
         val unit = density / TUNED_DENSITY
         val linkDistSq = LINK_DIST_SQ * unit * unit
         val now = frameNanos
+        if (animationsOff) {
+            val _ = quietTick()
+        }
         if (w <= 0f || h <= 0f || now == 0L) return@Canvas
 
         if (!field.seeded) {
@@ -188,10 +200,17 @@ fun HeaderMatrixDotsExpressive(
         field.n = countFor(w / unit, h / unit)
         val edgeFade = EDGE_FADE * unit
         val quietFeather = QUIET_FEATHER * unit
-        val quietZones = quiet().map { it.inflate(QUIET_MARGIN * unit) }
-        // How visible a point is: fading toward the bottom, before the edges, and round the logo.
-        fun visibility(px: Float, py: Float): Float =
-            depthFade(py, h) * edgeFade(px, py, w, edgeFade) * quietFade(px, py, quietZones, quietFeather)
+        val quietFeatherSq = quietFeather * quietFeather
+        val inflate = QUIET_MARGIN * unit
+        val rawQuiet = quiet()
+        val qCount = minOf(rawQuiet.size, field.qLeft.size)
+        for (k in 0 until qCount) {
+            val r = rawQuiet[k]
+            field.qLeft[k] = r.left - inflate
+            field.qTop[k] = r.top - inflate
+            field.qRight[k] = r.right + inflate
+            field.qBottom[k] = r.bottom + inflate
+        }
         val dt = if (field.lastNanos == 0L) 0f else ((now - field.lastNanos) / 1e9f).coerceIn(0f, MAX_STEP_SECONDS)
         field.lastNanos = now
         val t = (now - field.startNanos) / 1e9f
@@ -199,32 +218,49 @@ fun HeaderMatrixDotsExpressive(
 
         val x = field.x
         val y = field.y
+        val vis = field.vis
         val n = field.n
 
+        // Compute each particle's visibility once per frame instead of repeatedly in the link loop.
+        for (i in 0 until n) {
+            vis[i] = depthFade(y[i], h) * edgeFade(x[i], y[i], w, edgeFade) *
+                quietFade(x[i], y[i], field.qLeft, field.qTop, field.qRight, field.qBottom, qCount, quietFeather, quietFeatherSq)
+        }
+
         // Links between near dots, fading with distance and toward the bottom.
+        val strokeWidth = 1.4f * unit
         for (i in 0 until n) {
             if (!field.near[i]) continue
+            val vi = vis[i]
+            if (vi <= 0.01f) continue
+            val xi = x[i]
+            val yi = y[i]
             for (j in i + 1 until n) {
                 if (!field.near[j]) continue
-                val dx = x[i] - x[j]
-                val dy = y[i] - y[j]
+                val vj = vis[j]
+                if (vj <= 0.01f) continue
+                val dx = xi - x[j]
+                val dy = yi - y[j]
                 val d2 = dx * dx + dy * dy
                 if (d2 >= linkDistSq) continue
-                // The dimmest of its ends and middle: a link fades with whichever is going.
-                val fade = minOf(visibility(x[i], y[i]), visibility(x[j], y[j]), visibility((x[i] + x[j]) * 0.5f, (y[i] + y[j]) * 0.5f))
+                val mx = (xi + x[j]) * 0.5f
+                val my = (yi + y[j]) * 0.5f
+                val vm = depthFade(my, h) * edgeFade(mx, my, w, edgeFade) *
+                    quietFade(mx, my, field.qLeft, field.qTop, field.qRight, field.qBottom, qCount, quietFeather, quietFeatherSq)
+                val fade = minOf(vi, vj, vm)
                 if (fade <= 0.01f) continue
                 drawLine(
                     color = primary.copy(alpha = (1f - d2 / linkDistSq) * 0.30f * fade),
-                    start = Offset(x[i], y[i]),
+                    start = Offset(xi, yi),
                     end = Offset(x[j], y[j]),
-                    strokeWidth = 1.4f * unit
+                    strokeWidth = strokeWidth
                 )
             }
         }
 
         // Dots: far layer dim and still-ish, near layer pulsing with a soft tertiary glow.
         for (i in 0 until n) {
-            val fade = visibility(x[i], y[i])
+            val fade = vis[i]
             if (fade <= 0.01f) continue
             val center = Offset(x[i], y[i])
             if (!field.near[i]) {
@@ -256,13 +292,25 @@ private fun depthFade(y: Float, h: Float): Float {
 private fun edgeFade(x: Float, y: Float, w: Float, fade: Float): Float =
     smooth(minOf(x, w - x, y) / fade)
 
-/** [QUIET_ALPHA] inside any of [quiet], easing back to 1 over [feather] round each; 1 with none. */
-private fun quietFade(x: Float, y: Float, quiet: List<Rect>, feather: Float): Float {
+/** [QUIET_ALPHA] inside any quiet zone, easing back to 1 over [feather] round each; 1 with none. */
+private fun quietFade(
+    x: Float,
+    y: Float,
+    left: FloatArray,
+    top: FloatArray,
+    right: FloatArray,
+    bottom: FloatArray,
+    count: Int,
+    feather: Float,
+    featherSq: Float
+): Float {
     var fade = 1f
-    for (zone in quiet) {
-        val dx = maxOf(zone.left - x, 0f, x - zone.right)
-        val dy = maxOf(zone.top - y, 0f, y - zone.bottom)
-        val outside = kotlin.math.sqrt(dx * dx + dy * dy)
+    for (k in 0 until count) {
+        val dx = maxOf(left[k] - x, 0f, x - right[k])
+        val dy = maxOf(top[k] - y, 0f, y - bottom[k])
+        val d2 = dx * dx + dy * dy
+        if (d2 >= featherSq) continue
+        val outside = kotlin.math.sqrt(d2)
         fade = minOf(fade, QUIET_ALPHA + (1f - QUIET_ALPHA) * smooth(outside / feather))
     }
     return fade

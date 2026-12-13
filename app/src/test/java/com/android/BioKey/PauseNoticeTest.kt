@@ -98,6 +98,7 @@ class PauseNoticeTest {
         vault.pauseProtection(null)
         PauseNotice.update(context)
         PauseNotice.ResumeReceiver().onReceive(context, Intent(PauseNotice.ACTION_RESUME))
+        PauseNotice.awaitResumeForTests()
         assertTrue(vault.isProtectionActive())
         assertNull(posted)
     }
@@ -106,9 +107,11 @@ class PauseNoticeTest {
     fun theResumeButtonCanOnlyEverResume() {
         // Sent while protection is on (a stale button), or with another action: nothing changes.
         PauseNotice.ResumeReceiver().onReceive(context, Intent(PauseNotice.ACTION_RESUME))
+        PauseNotice.awaitResumeForTests()
         assertTrue(vault.isProtectionActive())
         vault.pauseProtection(null)
         PauseNotice.ResumeReceiver().onReceive(context, Intent("something.else"))
+        PauseNotice.awaitResumeForTests()
         assertFalse(vault.isProtectionActive())
     }
 

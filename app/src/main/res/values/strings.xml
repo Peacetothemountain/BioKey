@@ -110,11 +110,13 @@
     <string name="common_undo">Undo</string>
     <string name="common_turn_on">Turn on</string>
     <string name="common_close">Close</string>
+    <string name="common_dialog">Dialog</string>
     <string name="common_delete">Delete</string>
     <string name="common_paused">Paused</string>
     <string name="common_expanded">Shown</string>
     <string name="common_collapsed">Hidden</string>
     <string name="common_not_locked">Not locked</string>
+    <string name="common_try_again">Try again</string>
 
     <!-- Settings: backing up and restoring (BackupAndDiagnostics.kt). -->
     <string name="backup_cancelled">Backup cancelled. Try again.</string>
@@ -254,7 +256,7 @@
     <string name="home_app_locked">%1$s locked</string>
     <string name="home_lock_removed">Lock removed from %1$s</string>
     <string name="home_removed_from_profile">%1$s taken out of %2$s</string>
-    <string name="home_apps_failed">Couldn’t list your apps. Close BioKey and open it again to retry.</string>
+    <string name="home_apps_failed">Couldn’t list your apps.</string>
     <string name="home_no_match">No apps match “%1$s”</string>
     <string name="home_profile_empty">No apps in %1$s yet</string>
     <string name="home_no_apps">No apps found</string>
@@ -284,6 +286,7 @@
     <string name="home_choose_apps">Choose apps to lock</string>
     <!-- An app Android's own App lock locks too. -->
     <string name="home_row_also_locked_by_android">Also locked by Android</string>
+    <string name="profile_also_locked_by_android_summary">Manage in Android’s App lock settings</string>
 
     <!-- Main page: no screen lock (ScreenLockWatch), and adding a face or fingerprint. -->
     <string name="home_no_screen_lock_title">No screen lock</string>
@@ -610,6 +613,8 @@
     <string name="settings_new_apps_summary">For each app you install that auto-sort doesn’t lock</string>
     <string name="settings_private_space_title">Hide apps’ icons</string>
     <string name="settings_private_space_summary">Use private space to hide apps from others</string>
+    <string name="settings_android_app_lock_title">Android App lock</string>
+    <string name="settings_android_app_lock_summary">Manage Android’s built-in app lock</string>
     <string name="settings_alerts_on">If protection stops or was off</string>
     <string name="settings_alerts_off">Off · tap to allow notifications</string>
     <string name="settings_alerts_channel_off">Some are off in Android’s settings · tap to turn them on</string>
@@ -640,7 +645,34 @@
 
     <!-- Settings: Profiles. -->
     <string name="settings_auto_sort_title">Auto-sort into profiles</string>
-    <string name="settings_auto_sort_summary">Locks the apps it recognises and sorts them into Personal, Finance, Social and Work</string>
+    <string name="settings_auto_sort_summary">Locks the apps it recognizes and sorts them into Personal, Finance, Social and Work</string>
+    <string name="settings_resort_profiles_title">Re-sort built-in profiles</string>
+    <string name="settings_resort_profiles_summary">Moves misplaced apps to the right profile and unlocks everyday tools like Calculator</string>
+    <string name="settings_resort_dialog_title">Re-sort built-in profiles?</string>
+    <string name="settings_resort_dialog_note">Your custom profiles and apps you locked outside built-in profiles stay untouched.</string>
+    <string name="settings_resort_confirm">Re-sort</string>
+    <string name="settings_resort_confirm_prompt">Re-sort built-in profiles</string>
+    <string name="settings_resort_already_clean">Built-in profiles are already organized</string>
+    <plurals name="settings_resort_moved">
+        <item quantity="one">Move %1$d app to its right profile</item>
+        <item quantity="other">Move %1$d apps to their right profiles</item>
+    </plurals>
+    <plurals name="settings_resort_removed">
+        <item quantity="one">Remove and unlock %1$d everyday or utility app</item>
+        <item quantity="other">Remove and unlock %1$d everyday or utility apps</item>
+    </plurals>
+    <plurals name="settings_resort_added">
+        <item quantity="one">Add and lock %1$d newly recognized app</item>
+        <item quantity="other">Add and lock %1$d newly recognized apps</item>
+    </plurals>
+    <plurals name="settings_resort_done">
+        <item quantity="one">Re-sorted %1$d app</item>
+        <item quantity="other">Re-sorted %1$d apps</item>
+    </plurals>
+    <plurals name="settings_resort_more">
+        <item quantity="one">and %1$d more</item>
+        <item quantity="other">and %1$d more</item>
+    </plurals>
 
     <!-- Settings: Backup. -->
     <string name="settings_back_up_summary">A file of your locks and settings, kept safe by a password</string>

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.annotation.VisibleForTesting
 import com.android.BioKey.feature.main.MainActivity
+import com.android.BioKey.core.bestEffort
 
 /**
  * Brings BioKey back to the front once its accessibility service has been switched on, when it
@@ -39,7 +40,7 @@ object AccessibilityReturn {
     /** The service has just come on: back to BioKey, if that is where the owner came from. */
     fun comeBack(context: Context) {
         if (!take()) return
-        runCatching {
+        bestEffort {
             context.startActivity(
                 Intent(context, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)

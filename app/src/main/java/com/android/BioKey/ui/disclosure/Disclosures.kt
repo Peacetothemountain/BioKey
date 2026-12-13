@@ -27,18 +27,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Accessibility
-import androidx.compose.material.icons.filled.AppSettingsAlt
-import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.rounded.Accessibility
+import androidx.compose.material.icons.rounded.AppSettingsAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -70,6 +68,7 @@ import com.android.BioKey.ui.security.ProtectDialogWindow
 import com.android.BioKey.ui.security.rejectObscuredTouches
 import com.android.BioKey.ui.theme.IconBadge
 import com.android.BioKey.ui.theme.BioKeySheet
+import com.android.BioKey.ui.theme.rememberExpandedSheetState
 
 /**
  * Google Play's prominent-disclosure rule: before BioKey sends the user to grant a sensitive
@@ -85,7 +84,7 @@ enum class Disclosure(
     @StringRes val turningOff: Int = R.string.disclosure_turning_off
 ) {
     ACCESSIBILITY(
-        Icons.Default.Accessibility,
+        Icons.Rounded.Accessibility,
         R.string.disclosure_accessibility_title,
         reads = listOfNotNull(
             R.string.disclosure_accessibility_reads_app_on_screen,
@@ -108,7 +107,7 @@ enum class Disclosure(
         )
     ),
     COMPATIBILITY(
-        Icons.Default.AppSettingsAlt,
+        Icons.Rounded.AppSettingsAlt,
         R.string.disclosure_compatibility_title,
         reads = listOf(R.string.disclosure_compatibility_reads, R.string.disclosure_compatibility_reads_recent),
         usedFor = listOf(
@@ -353,13 +352,13 @@ fun rememberNotificationPermission(): NotificationPermission {
     return permission
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun DisclosureSheet(disclosure: Disclosure, onAgree: () -> Unit, onDecline: () -> Unit) {
     BioKeySheet(
         onDismissRequest = onDecline,
         // Hidden or fully open: never half-open, so the whole disclosure is in view.
-        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded))
+        sheetState = rememberExpandedSheetState()
     ) {
         ProtectDialogWindow()
         Column(
@@ -376,7 +375,7 @@ private fun DisclosureSheet(disclosure: Disclosure, onAgree: () -> Unit, onDecli
         ) {
             IconBadge(disclosure.icon, size = 52.dp)
             Spacer(Modifier.height(16.dp))
-            Text(stringResource(disclosure.title), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+            Text(stringResource(disclosure.title), style = MaterialTheme.typography.headlineSmallEmphasized, modifier = Modifier.semantics { heading() })
             Spacer(Modifier.height(20.dp))
             DisclosureSection(stringResource(R.string.disclosure_section_reads), disclosure.reads.map(::DisclosureLine))
             DisclosureSection(stringResource(R.string.disclosure_section_used_for), disclosure.usedFor.map(::DisclosureLine))
@@ -393,24 +392,26 @@ private fun DisclosureSheet(disclosure: Disclosure, onAgree: () -> Unit, onDecli
             val sheetContext = LocalContext.current
             TextButton(
                 onClick = { IntentNavigationHelper.openWebPage(sheetContext, IntentNavigationHelper.PRIVACY_POLICY_URL) },
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.offset(x = -ButtonDefaults.TextButtonContentPadding.calculateLeftPadding(LayoutDirection.Ltr))
             ) {
                 Text(stringResource(R.string.disclosure_read_privacy_policy))
             }
             Spacer(Modifier.height(24.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = onDecline, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.common_not_now)) }
-                Button(onClick = onAgree, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.disclosure_agree)) }
+                OutlinedButton(onClick = onDecline, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text(stringResource(R.string.common_not_now)) }
+                Button(onClick = onAgree, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text(stringResource(R.string.disclosure_agree)) }
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun DisclosureSection(title: String, lines: List<DisclosureLine>) {
     Text(
         title,
-        style = MaterialTheme.typography.titleSmall,
+        style = MaterialTheme.typography.titleSmallEmphasized,
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.semantics { heading() }
     )

@@ -31,15 +31,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.Accessibility
-import androidx.compose.material.icons.filled.AppSettingsAlt
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.automirrored.filled.HelpOutline
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Accessibility
+import androidx.compose.material.icons.rounded.AppSettingsAlt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.Surface
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.stateDescription
@@ -48,14 +52,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.BioKey.core.security.UnlockAttempts
 import com.android.BioKey.ui.theme.SectionHeader
+import com.android.BioKey.ui.theme.animationsEnabled
 import java.text.NumberFormat
 import kotlinx.coroutines.delay
-import androidx.compose.material.icons.filled.Fingerprint
-import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.Password
-import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Password
+import androidx.compose.material.icons.rounded.Policy
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,7 +68,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -78,6 +82,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -110,6 +115,7 @@ import com.android.BioKey.ui.theme.GroupInset
 import com.android.BioKey.ui.theme.GroupRow
 import com.android.BioKey.ui.theme.scaledWithText
 import com.android.BioKey.ui.theme.springPress
+import com.android.BioKey.core.bestEffort
 
 /**
  * First-run setup, as a short checklist: give BioKey a way to see which app is open, then confirm
@@ -123,6 +129,7 @@ import com.android.BioKey.ui.theme.springPress
  *
  * [needsScreenLock]: the final check failed because the phone has no screen lock.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SetupScreenExpressive(
     isAuthenticating: Boolean = false,
@@ -151,12 +158,22 @@ fun SetupScreenExpressive(
     var cameBackWithoutService by rememberSaveable { mutableStateOf(false) }
     /** "Turn on" opens BioKey's own page there, not the whole list (where the step says what to tap). */
     var opensOwnPage by remember { mutableStateOf(false) }
+    val res = LocalResources.current
     /** What a locked app will ask for, in BioKey's words ("your face, fingerprint or screen lock"). */
-    var asksFor by remember { mutableStateOf(UnlockMethods.asksFor(context)) }
+    var asksFor by remember(res) { mutableStateOf(res.getString(R.string.unlock_asks_any)) }
     val ready = a11yActive || (compatibilityMode && usageAccess && overlay)
     val autoSortOn by remember { SecurityVault.getInstance(context).autoSortProfilesFlow }.collectAsStateWithLifecycle()
 
-    // Read when the screen resumes (back from Android's settings): the steps follow, nothing more.
+    // Nothing here takes focus by itself. Without touch (a phone just started, a keyboard
+    // attached) Android hands a new window's first control focus, and the reset card's expander
+    // came up drawn as focused before anything was pressed; let go, it was handed straight back.
+    // So the page itself holds it, which draws nothing, as the screen comes up, comes back or
+    // its window gains focus; a key that moves focus goes on from there to the first control.
+    val pageFocus = remember { FocusRequester() }
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    var resumes by remember { mutableIntStateOf(0) }
+
+    // Read once on every resume (including initial entry and back from Android's settings): the steps follow, nothing more.
     LifecycleResumeEffect(Unit) {
         a11yActive = BioKeyAccessibilityService.isServiceEnabled(context)
         compatibilityMode = !a11yActive && AdvancedProtection.blocksBioKey(context)
@@ -167,25 +184,13 @@ fun SetupScreenExpressive(
         val usesAccessibility = !a11yActive && !compatibilityMode
         restricted = if (usesAccessibility) RestrictedSettingsHelper.verdict(context) else RestrictedSettingsHelper.Verdict.NOT_BLOCKED
         opensOwnPage = usesAccessibility && IntentNavigationHelper.opensOwnAccessibilityPage(context)
-        onPauseOrDispose { }
-    }
-
-    // Nothing here takes focus by itself. Without touch (a phone just started, a keyboard
-    // attached) Android hands a new window's first control focus, and the reset card's expander
-    // came up drawn as focused before anything was pressed; let go, it was handed straight back.
-    // So the page itself holds it, which draws nothing, as the screen comes up, comes back or
-    // its window gains focus; a key that moves focus goes on from there to the first control.
-    val pageFocus = remember { FocusRequester() }
-    val windowFocused = LocalWindowInfo.current.isWindowFocused
-    var resumes by remember { mutableIntStateOf(0) }
-    LifecycleResumeEffect(Unit) {
         resumes++
         onPauseOrDispose { }
     }
     LaunchedEffect(resumes, windowFocused) {
         if (!windowFocused) return@LaunchedEffect
         repeat(2) { withFrameNanos { } }
-        runCatching { pageFocus.requestFocus() }
+        bestEffort { pageFocus.requestFocus() }
     }
 
     val openAccessibility = {
@@ -200,14 +205,14 @@ fun SetupScreenExpressive(
         if (compatibilityMode) {
             add(
                 Step(
-                    Icons.Default.AppSettingsAlt, stringResource(R.string.setup_usage_access_title),
+                    Icons.Rounded.AppSettingsAlt, stringResource(R.string.setup_usage_access_title),
                     stringResource(R.string.setup_usage_access_text),
                     done = usageAccess, doneText = stringResource(R.string.setup_usage_access_done), onClick = openCompatibility
                 )
             )
             add(
                 Step(
-                    Icons.Default.Layers, stringResource(R.string.setup_overlay_title),
+                    Icons.Rounded.Layers, stringResource(R.string.setup_overlay_title),
                     stringResource(R.string.setup_overlay_text),
                     done = overlay, doneText = stringResource(R.string.setup_overlay_done), onClick = openCompatibility
                 )
@@ -215,7 +220,7 @@ fun SetupScreenExpressive(
         } else {
             add(
                 Step(
-                    Icons.Default.Accessibility, stringResource(R.string.setup_accessibility_title),
+                    Icons.Rounded.Accessibility, stringResource(R.string.setup_accessibility_title),
                     // Where the list opens rather than BioKey's own page, which entry to tap; back
                     // without it on, that it isn't yet.
                     when {
@@ -232,7 +237,7 @@ fun SetupScreenExpressive(
             val sure = restricted == RestrictedSettingsHelper.Verdict.BLOCKED
             add(
                 Step(
-                    Icons.Default.Policy,
+                    Icons.Rounded.Policy,
                     stringResource(if (sure) R.string.setup_restricted_title else R.string.setup_restricted_help_title),
                     // Android offers the ⋮ item only once its "restricted setting" dialog has been seen.
                     stringResource(if (sure) R.string.setup_restricted_text else R.string.setup_restricted_help_text),
@@ -245,7 +250,7 @@ fun SetupScreenExpressive(
         if (needsScreenLock) {
             add(
                 Step(
-                    Icons.Default.Password, stringResource(R.string.setup_screen_lock_title),
+                    Icons.Rounded.Password, stringResource(R.string.setup_screen_lock_title),
                     stringResource(R.string.setup_screen_lock_text),
                     done = false
                 ) { IntentNavigationHelper.openScreenLockSetup(context) }
@@ -256,7 +261,7 @@ fun SetupScreenExpressive(
             add(
                 Step(
                     // Under its own "Optional" heading, so its title needn't say so.
-                    Icons.Default.Notifications, stringResource(R.string.setup_notifications_step_title),
+                    Icons.Rounded.Notifications, stringResource(R.string.setup_notifications_step_title),
                     stringResource(notificationsText(cleared != null, notifications.allowed, Build.VERSION.SDK_INT)),
                     done = notifications.allowed,
                     doneText = stringResource(R.string.setup_notifications_done),
@@ -269,7 +274,7 @@ fun SetupScreenExpressive(
         }
         add(
             Step(
-                Icons.Default.Fingerprint, stringResource(R.string.setup_confirm_title),
+                Icons.Rounded.Fingerprint, stringResource(R.string.setup_confirm_title),
                 // BioKey's own words for what the step is for, not the prompt's instruction.
                 stringResource(R.string.setup_confirm_text, asksFor),
                 done = false,
@@ -287,16 +292,19 @@ fun SetupScreenExpressive(
             .focusTarget()
     ) {
         // The constellation thins out round the logo, the title and the line under it: no link
-        // crosses the first words a new owner reads.
-        var fieldOrigin by remember { mutableStateOf(Offset.Zero) }
-        val quietZones = remember { mutableStateMapOf<Int, Rect>() }
+        // crosses the first words a new owner reads. Held without Snapshot state so scrolling
+        // never fires Snapshot invalidations or allocates translated lists per frame.
+        val quietHolder = remember { SetupQuietHolder() }
+        val animationsOn = animationsEnabled()
+        quietHolder.trackRedraws = !animationsOn
         HeaderMatrixDotsExpressive(
             Modifier
                 .fillMaxWidth()
                 .height(360.dp)
                 .align(Alignment.TopCenter)
-                .onGloballyPositioned { fieldOrigin = it.positionInRoot() },
-            quiet = { quietZones.values.map { it.translate(-fieldOrigin) } }
+                .onGloballyPositioned { quietHolder.setOrigin(it.positionInRoot()) },
+            quiet = quietHolder.provider,
+            quietTick = quietHolder.tickProvider
         )
 
         // The button's bar, as tall as it is (the button, its margins, the navigation bar; more
@@ -313,24 +321,24 @@ fun SetupScreenExpressive(
                 .padding(bottom = with(density) { barHeight.toDp() } + 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Spacer(Modifier.height(48.dp))
-            BioKeyLogo(Modifier.size(104.dp, 118.dp).onGloballyPositioned { quietZones[0] = it.boundsInRoot() })
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(16.dp))
+            BioKeyLogo(Modifier.size(76.dp, 86.dp).onGloballyPositioned { quietHolder.setZone(0, it.boundsInRoot()) })
+            Spacer(Modifier.height(12.dp))
             Text(
                 stringResource(R.string.setup_title),
-                style = MaterialTheme.typography.headlineMedium,
-                modifier = Modifier.semantics { heading() }.onGloballyPositioned { quietZones[1] = it.boundsInRoot() }
+                style = MaterialTheme.typography.headlineMediumEmphasized,
+                modifier = Modifier.semantics { heading() }.onGloballyPositioned { quietHolder.setZone(1, it.boundsInRoot()) }
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
                 stringResource(R.string.setup_subtitle, asksFor),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 32.dp).onGloballyPositioned { quietZones[2] = it.boundsInRoot() }
+                modifier = Modifier.padding(horizontal = 32.dp).onGloballyPositioned { quietHolder.setZone(2, it.boundsInRoot()) }
             )
             if (cleared != null) {
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(14.dp))
                 // Why BioKey is being set up again, lined up with the steps below: what happened in
                 // a line or two, the rest (what waits a day, and when a restore is possible again)
                 // behind an expander, so the steps stay in view.
@@ -339,11 +347,11 @@ fun SetupScreenExpressive(
                 ResetCard(
                     headline = stringResource(R.string.storage_cleared_notification_title),
                     what = what,
-                    wait = restoreWaitText(),
+                    wait = { restoreWaitText() },
                     modifier = Modifier.padding(horizontal = GroupInset)
                 )
             }
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(14.dp))
             // The steps setup needs, numbered; help for one of them on a card of its own under
             // them; the optional step under a heading of its own. The count is of the numbered ones.
             val required = steps.filter { it.part == SetupPart.STEP }
@@ -351,18 +359,31 @@ fun SetupScreenExpressive(
             val optional = steps.filter { it.part == SetupPart.OPTIONAL }
             // The step to do now: the first one not done (the main button below does it).
             val current = required.indexOfFirst { !it.done }
-            Text(
-                pluralStringResource(R.plurals.setup_progress, required.size, required.count { it.done }, required.size),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            val doneCount = required.count { it.done }
+            val progressFraction = if (required.isEmpty()) 0f else doneCount.toFloat() / required.size.toFloat()
+            val animateWave = animationsEnabled()
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = GroupInset + 16.dp)
                     .padding(bottom = 8.dp)
-                    // Read out as a step is done, back from Android's settings.
-                    .semantics { liveRegion = LiveRegionMode.Polite }
-                    .testTag(SETUP_PROGRESS_TAG)
-            )
+            ) {
+                Text(
+                    pluralStringResource(R.plurals.setup_progress, required.size, doneCount, required.size),
+                    style = MaterialTheme.typography.labelLargeEmphasized,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        // Read out as a step is done, back from Android's settings.
+                        .semantics { liveRegion = LiveRegionMode.Polite }
+                        .testTag(SETUP_PROGRESS_TAG)
+                )
+                Spacer(Modifier.height(4.dp))
+                LinearWavyProgressIndicator(
+                    progress = { progressFraction },
+                    modifier = Modifier.fillMaxWidth(),
+                    waveSpeed = if (animateWave) WavyProgressIndicatorDefaults.LinearDeterminateWavelength else 0.dp
+                )
+            }
             Group(count = required.size) { i ->
                 val step = required[i]
                 val state = when {
@@ -398,7 +419,7 @@ fun SetupScreenExpressive(
                 HelpCard(step, stateDescription = if (step.ifNeeded) stringResource(R.string.setup_step_if_needed) else null)
             }
             if (optional.isNotEmpty()) {
-                SectionHeader(stringResource(R.string.setup_optional_heading), Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SectionHeader(stringResource(R.string.setup_optional_heading), Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant, top = 12.dp)
                 Group(count = optional.size) { i ->
                     val step = optional[i]
                     StepRow(
@@ -414,7 +435,7 @@ fun SetupScreenExpressive(
             }
             // Before finishing, what finishing does besides: auto-sort locks the apps it knows.
             if (autoSortOn) {
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -422,7 +443,7 @@ fun SetupScreenExpressive(
                         .semantics(mergeDescendants = true) { }
                 ) {
                     Icon(
-                        Icons.Default.Lock,
+                        Icons.Rounded.Lock,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 1.dp).size(20.dp.scaledWithText())
@@ -436,7 +457,7 @@ fun SetupScreenExpressive(
                 }
             }
             // Always there, so an error coming up doesn't move anything above it.
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
             // Always there, empty without an error, so the error is read out as it comes up after
             // the system prompt: a live region is read when its text changes, not when it first appears.
             Text(
@@ -462,7 +483,7 @@ fun SetupScreenExpressive(
             Spacer(
                 Modifier
                     .fillMaxWidth()
-                    .height(24.dp)
+                    .height(12.dp)
                     .background(Brush.verticalGradient(listOf(page.copy(alpha = 0f), page)))
             )
             Box(
@@ -470,7 +491,7 @@ fun SetupScreenExpressive(
                     .fillMaxWidth()
                     .background(page)
                     .navigationBarsPadding()
-                    .padding(start = 32.dp, end = 32.dp, bottom = 16.dp),
+                    .padding(start = 32.dp, end = 32.dp, bottom = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Button(
@@ -483,8 +504,8 @@ fun SetupScreenExpressive(
                             else -> openAccessibility()
                         }
                     },
+                    shapes = ButtonDefaults.shapes(),
                     enabled = !isAuthenticating,
-                    shape = CircleShape,
                     modifier = Modifier
                         .widthIn(max = 360.dp)
                         .fillMaxWidth()
@@ -492,7 +513,7 @@ fun SetupScreenExpressive(
                         .springPress(enabled = !isAuthenticating)
                 ) {
                     Icon(
-                        if (ready && !needsScreenLock) Icons.Default.Fingerprint else Icons.AutoMirrored.Filled.OpenInNew,
+                        if (ready && !needsScreenLock) Icons.Rounded.Fingerprint else Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = null,
                         modifier = Modifier.size(20.dp)
                     )
@@ -507,7 +528,7 @@ fun SetupScreenExpressive(
                                 else -> R.string.setup_button_accessibility
                             }
                         ),
-                        style = MaterialTheme.typography.titleMedium
+                        style = MaterialTheme.typography.titleMediumEmphasized
                     )
                 }
             }
@@ -609,7 +630,7 @@ private fun StepRow(
 @Composable
 private fun ActionMark(opensExternally: Boolean) {
     Icon(
-        if (opensExternally) Icons.AutoMirrored.Filled.OpenInNew else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+        if (opensExternally) Icons.AutoMirrored.Rounded.OpenInNew else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
         contentDescription = null,
         tint = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.size(if (opensExternally) 20.dp else 24.dp)
@@ -620,6 +641,7 @@ private fun ActionMark(opensExternally: Boolean) {
  * Help for a step (Android blocking the accessibility switch): not a step, so no number and no
  * place in the count, and drawn as help is, an outlined card with a question mark, under the steps.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HelpCard(step: Step, stateDescription: String?) {
     val colors = MaterialTheme.colorScheme
@@ -636,11 +658,11 @@ private fun HelpCard(step: Step, stateDescription: String?) {
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(40.dp.scaledWithText()), contentAlignment = Alignment.Center) {
-                Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, tint = colors.primary, modifier = Modifier.size(24.dp.scaledWithText()))
+                Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = null, tint = colors.primary, modifier = Modifier.size(24.dp.scaledWithText()))
             }
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
-                Text(step.title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                Text(step.title, style = MaterialTheme.typography.titleSmallEmphasized, color = colors.onSurface)
                 Text(step.subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
             Spacer(Modifier.width(12.dp))
@@ -653,10 +675,11 @@ private fun HelpCard(step: Step, stateDescription: String?) {
 private enum class StepState { DONE, CURRENT, LATER, BLOCKED }
 
 /**
- * A step's circle: a tick on the primary colour when done; else its [number] (a numbered step) or
- * [icon] (the optional one); the step to do now in the primary container with a ring round it; the
- * rest in a quiet neutral circle.
+ * A step's badge: a tick on the primary circle when done; else its [number] (a numbered step) or
+ * [icon] (the optional one); the step to do now uses an expressive squircle in primary container
+ * with a primary ring; the rest sit in a quiet neutral circle.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun StepBadge(state: StepState, number: Int? = null, icon: ImageVector? = null) {
     val colors = MaterialTheme.colorScheme
@@ -665,24 +688,66 @@ private fun StepBadge(state: StepState, number: Int? = null, icon: ImageVector? 
         StepState.CURRENT -> colors.primaryContainer to colors.onPrimaryContainer
         else -> colors.surfaceContainerHighest to colors.onSurfaceVariant
     }
+    val shape = if (state == StepState.CURRENT) RoundedCornerShape(14.dp) else CircleShape
     val size = 40.dp.scaledWithText()
     Box(
         modifier = Modifier
             .size(size)
-            .background(container, CircleShape)
-            .then(if (state == StepState.CURRENT) Modifier.border(2.dp, colors.primary, CircleShape) else Modifier),
+            .background(container, shape)
+            .then(if (state == StepState.CURRENT) Modifier.border(2.dp, colors.primary, shape) else Modifier),
         contentAlignment = Alignment.Center
     ) {
         when {
-            state == StepState.DONE -> Icon(Icons.Default.Check, contentDescription = null, tint = tint, modifier = Modifier.size(size * 0.55f))
-            number != null -> Text(
-                NumberFormat.getIntegerInstance().format(number),
-                style = MaterialTheme.typography.titleMedium,
-                color = tint,
-                // Grows with the text, up to the circle's own growth: never larger than its circle.
-                fontSize = MaterialTheme.typography.titleMedium.fontSize.let { if (LocalDensity.current.fontScale > 1.5f) it * (1.5f / LocalDensity.current.fontScale) else it }
-            )
+            state == StepState.DONE -> Icon(Icons.Rounded.Check, contentDescription = null, tint = tint, modifier = Modifier.size(size * 0.55f))
+            number != null -> {
+                val numberFormat = remember { NumberFormat.getIntegerInstance() }
+                Text(
+                    numberFormat.format(number),
+                    style = MaterialTheme.typography.titleMediumEmphasized,
+                    color = tint,
+                    // Grows with the text, up to the circle's own growth: never larger than its circle.
+                    fontSize = MaterialTheme.typography.titleMediumEmphasized.fontSize.let { if (LocalDensity.current.fontScale > 1.5f) it * (1.5f / LocalDensity.current.fontScale) else it }
+                )
+            }
             icon != null -> Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(size * 0.55f))
         }
+    }
+}
+
+/** Caches translated quiet-zone rects for [SetupScreenExpressive] without Snapshot writes per scroll pixel. */
+private class SetupQuietHolder {
+    private var origin = Offset.Zero
+    private val raw = arrayOfNulls<Rect>(3)
+    private val translated = ArrayList<Rect>(3)
+    private var dirty = true
+    /** Only bumps Snapshot state when animations are off and Canvas isn't already ticking per frame. */
+    var trackRedraws = false
+    private val redrawTick = mutableIntStateOf(0)
+
+    fun setOrigin(value: Offset) {
+        if (origin != value) {
+            origin = value
+            dirty = true
+            if (trackRedraws) redrawTick.intValue++
+        }
+    }
+
+    fun setZone(index: Int, rect: Rect) {
+        if (raw[index] != rect) {
+            raw[index] = rect
+            dirty = true
+            if (trackRedraws) redrawTick.intValue++
+        }
+    }
+
+    val tickProvider: () -> Int = { redrawTick.intValue }
+
+    val provider: () -> List<Rect> = {
+        if (dirty) {
+            translated.clear()
+            for (r in raw) if (r != null) translated.add(r.translate(-origin))
+            dirty = false
+        }
+        translated
     }
 }

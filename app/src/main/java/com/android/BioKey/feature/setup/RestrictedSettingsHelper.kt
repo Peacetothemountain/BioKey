@@ -50,7 +50,7 @@ object RestrictedSettingsHelper {
                 pm.getApplicationInfo(installer, 0).flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             }.getOrDefault(false)
             val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return Verdict.UNSURE
-            val mode = if (Build.VERSION.SDK_INT >= 36) {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
                 appOps.checkOpNoThrow(OPSTR_ACCESS_RESTRICTED_SETTINGS, context.applicationInfo.uid, context.packageName)
             } else {
                 @Suppress("DEPRECATION")

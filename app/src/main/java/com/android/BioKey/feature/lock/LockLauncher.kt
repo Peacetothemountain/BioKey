@@ -11,11 +11,21 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.util.Log
 import android.view.Display
+import java.lang.ref.WeakReference
 import com.android.BioKey.core.diagnostics.EngineTrace
+import com.android.BioKey.core.bestEffort
 
 /** Starts [LockScreenActivity] from a background component (either detection engine). */
 object LockLauncher {
     private const val TAG = "LockLauncher"
+    @Volatile private var freeformCache: Pair<WeakReference<PackageManager>, Boolean>? = null
+
+    private fun hasFreeformFeature(pm: PackageManager): Boolean {
+        freeformCache?.let { (ref, value) -> if (ref.get() === pm) return value }
+        return pm.hasSystemFeature(PackageManager.FEATURE_FREEFORM_WINDOW_MANAGEMENT).also {
+            freeformCache = WeakReference(pm) to it
+        }
+    }
 
     /**
      * Returns false if the lock screen could not be started (the caller must fail closed). True
@@ -85,7 +95,7 @@ object LockLauncher {
                 creatorOptions.setLaunchBounds(bounds)
                 sendOptions.setLaunchBounds(bounds)
             }
-            if (Build.VERSION.SDK_INT >= 36) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
                 creatorOptions.setPendingIntentCreatorBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS)
                 sendOptions.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -135,7 +145,7 @@ object LockLauncher {
      */
     internal fun wholeDisplay(context: Context, displayId: Int): Rect? {
         if (displayId == Display.DEFAULT_DISPLAY) return null
-        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_FREEFORM_WINDOW_MANAGEMENT)) return null
+        if (!hasFreeformFeature(context.packageManager)) return null
         return runCatching {
             val display = context.getSystemService(DisplayManager::class.java)?.getDisplay(displayId) ?: return null
             // The display's own size, in its current rotation: there is no window here to measure.
@@ -152,7 +162,7 @@ object LockLauncher {
  * off screen). Never throws.
  */
 internal fun Context.goHome(displayId: Int? = null) {
-    runCatching {
+    bestEffort {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (displayId != null && displayId != Display.DEFAULT_DISPLAY) {
             startActivity(intent, ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle())

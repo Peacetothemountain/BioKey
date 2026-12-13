@@ -51,12 +51,18 @@ internal class SelfProtectionDetector(private val service: BioKeyAccessibilitySe
             "com.huawei.systemmanager"
         )
 
+        internal val hostPackages: Set<String> get() = HOST_PACKAGES
+
         /**
          * Settings, installers, permission and security apps: where BioKey's own pages are, and
          * where a settings trip BioKey started may lead
          * ([com.android.BioKey.core.security.LockStateTracker.beginExternalNavigation]).
-         * For both engines.
+         * Verifies system/store provenance so sideloaded APKs cannot squat unclaimed OEM names.
          */
+        fun isHostPackage(context: Context, pkg: String): Boolean =
+            pkg in HOST_PACKAGES && ForegroundRules.isVerifiedHostProvenance(context, pkg)
+
+        /** Raw package-name check for unit tests that operate without a PackageManager. */
         fun isHostPackage(pkg: String) = pkg in HOST_PACKAGES
 
         /** Android's own confirm-your-PIN and biometric screens (also used outside self-protection). */

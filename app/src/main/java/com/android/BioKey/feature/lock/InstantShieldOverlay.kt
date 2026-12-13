@@ -20,6 +20,7 @@ import com.android.BioKey.core.diagnostics.LatencyMarks
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.ui.security.WindowProtection
+import com.android.BioKey.core.bestEffort
 
 /**
  * Full-screen cover drawn the instant a locked app reaches the screen, before
@@ -155,7 +156,7 @@ class InstantShieldOverlay(
     private val fastVerifyRunnable = Runnable {
         val pkg = targetPackage ?: return@Runnable
         if (isShowing && (!LockScreenActivity.isLockScreenResumed || LockScreenActivity.activeLockedTarget != pkg)) {
-            onTimeout(pkg, 0)
+            val _ = onTimeout(pkg, 0)
         }
     }
 
@@ -202,7 +203,7 @@ class InstantShieldOverlay(
     }
 
     init {
-        if (takeFocus && Build.VERSION.SDK_INT >= 33) cancelOnBack()
+        if (takeFocus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) cancelOnBack()
         mainHandler.post(::attach)
     }
 
@@ -218,7 +219,7 @@ class InstantShieldOverlay(
     }
 
     private fun applyInsets() {
-        runCatching {
+        bestEffort {
             val bars = windowManager.currentWindowMetrics.windowInsets
                 .getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             cover.applySystemBarInsets(bars.left, bars.top, bars.right, bars.bottom)
@@ -247,7 +248,7 @@ class InstantShieldOverlay(
         }
         cover.refreshPalette()
         applyInsets()
-        if (windowAdded) runCatching { windowManager.updateViewLayout(cover, layoutParams) }
+        if (windowAdded) bestEffort { windowManager.updateViewLayout(cover, layoutParams) }
     }
 
     /** True while covering for a launch that was predicted from a tap but hasn't appeared yet. */
@@ -292,7 +293,7 @@ class InstantShieldOverlay(
                 cover.onUnlock = { tapped(onTapped) }
                 if (takeFocus) {
                     setFocusable(true)
-                    runCatching { windowManager.updateViewLayout(cover, layoutParams) }
+                    bestEffort { windowManager.updateViewLayout(cover, layoutParams) }
                 }
                 startVerification()
             }
@@ -418,13 +419,16 @@ class InstantShieldOverlay(
             cover.bind(cached.label, cached.icon, isBioKey = false, accent = cached.accent, dark = cached.dark)
             return
         }
-        // Nothing is asked of the package manager before the first frame: the name, when it isn't
-        // known yet, comes with the icon a moment later.
-        val label = AppInfoCache.cachedLabel(target)
-        cover.bind(label.orEmpty(), null, isBioKey = false)
+        // Nothing is asked of the package manager before the first frame: keep hot metadata
+        // (accent + light/dark scheme) even after memory trimming, and fill the bitmap once loaded.
+        val meta = AppInfoCache.cachedMeta(target)
+        val label = meta?.label ?: AppInfoCache.cachedLabel(target)
+        val initialDark = meta?.dark
+        cover.bind(label.orEmpty(), null, isBioKey = false, accent = meta?.accent, dark = initialDark)
         AppInfoCache.load(service, target) { loaded ->
             if (isShowing && targetPackage == target) {
                 if (label == null) cover.setLabel(loaded.label)
+                if (loaded.dark != initialDark) cover.setScheme(loaded.dark)
                 cover.setIcon(loaded.icon, loaded.accent)
             }
         }
@@ -509,7 +513,7 @@ class InstantShieldOverlay(
         isDestroyed = true
         hide(force = true)
         if (windowAdded) {
-            runCatching { windowManager.removeViewImmediate(cover) }
+            bestEffort { windowManager.removeViewImmediate(cover) }
             windowAdded = false
         }
     }

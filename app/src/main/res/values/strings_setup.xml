@@ -74,7 +74,7 @@
     <string name="setup_restore_wait_running">You can restore a backup or set a passphrase from %1$s. The wait is in case someone else reset BioKey to get past its locks.</string>
     <string name="setup_notifications_done">Allowed, so BioKey can tell you if protection stops</string>
     <!-- Under the steps, before the owner finishes: the kinds are AppClassifier's, by the profile each goes in. -->
-    <string name="setup_auto_sort_note">When you finish, BioKey also locks the apps it recognises, such as banking, chat, email, camera, photos and web browsers, and sorts them into its Personal, Finance, Social and Work profiles. Change them on BioKey’s main page. Turning off “%1$s” in BioKey’s settings stops it locking apps you install later. Apps it has already locked stay locked.</string>
+    <string name="setup_auto_sort_note">When you finish, BioKey also locks the apps it recognizes, such as banking, chat, email, photos and web browsers, and sorts them into its Personal, Finance, Social and Work profiles. Change them on BioKey’s main page. Turning off “%1$s” in BioKey’s settings stops it locking apps you install later. Apps it has already locked stay locked.</string>
     <!-- Home's card after setup, once: how many apps auto-sort locked. -->
     <plurals name="home_auto_sort_title">
         <item quantity="one">BioKey locked %1$d app for you</item>

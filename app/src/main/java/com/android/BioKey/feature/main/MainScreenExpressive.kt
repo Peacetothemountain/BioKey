@@ -4,6 +4,8 @@ import android.os.Handler
 import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.CapturedAnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -45,6 +47,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -53,21 +56,25 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -90,14 +97,21 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -135,6 +149,7 @@ import com.android.BioKey.ui.disclosure.rememberNotificationPermission
 import com.android.BioKey.ui.navigation.IntentNavigationHelper
 import com.android.BioKey.ui.security.rejectObscuredTouches
 import com.android.BioKey.ui.theme.BioKeyMessages
+import com.android.BioKey.ui.theme.BioKeySwitch
 import com.android.BioKey.ui.theme.GroupGap
 import com.android.BioKey.ui.theme.GroupInset
 import com.android.BioKey.ui.theme.GroupRow
@@ -144,6 +159,7 @@ import com.android.BioKey.ui.theme.SEPARATOR
 import com.android.BioKey.ui.theme.SectionHeader
 import com.android.BioKey.ui.theme.SectionHeaderTop
 import com.android.BioKey.ui.theme.SectionHeaderTopAfterChips
+import com.android.BioKey.ui.theme.animationsEnabled
 import com.android.BioKey.ui.theme.scaledWithText
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -188,6 +204,7 @@ private const val CONTENT_HEADER = "header"
  * every switch works. A profile is a page of its own: its card holds everything about it, so a
  * profile is edited inside the profile. Tapping an app opens its options (lock, which profile).
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun MainScreenExpressive(
     mode: ProtectionEngine.Mode,
@@ -218,6 +235,7 @@ fun MainScreenExpressive(
     val profiles by vault.profilesFlow.collectAsStateWithLifecycle()
     val defaultTimeout by vault.timeoutModeFlow.collectAsStateWithLifecycle()
     val autoSortProfiles by vault.autoSortProfilesFlow.collectAsStateWithLifecycle()
+    val bulkMutation by vault.bulkMutationVersion.collectAsStateWithLifecycle()
     val packageChangeVersion by BioKeyApplication.packageChangeVersion.collectAsStateWithLifecycle()
     val disclosures = rememberDisclosureGate()
     val notifications = rememberNotificationPermission()
@@ -226,12 +244,17 @@ fun MainScreenExpressive(
     var installedApps by remember { mutableStateOf(InstalledAppsCache.apps) }
     var isLoadingApps by remember { mutableStateOf(installedApps.isEmpty()) }
     var appsFailed by remember { mutableStateOf(false) }
+    var loadRetry by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(packageChangeVersion) {
-        if (InstalledAppsCache.isCurrent(packageChangeVersion)) {
+    LaunchedEffect(packageChangeVersion, loadRetry) {
+        if (loadRetry == 0 && InstalledAppsCache.isCurrent(packageChangeVersion)) {
             installedApps = InstalledAppsCache.apps
             isLoadingApps = false
             return@LaunchedEffect
+        }
+        if (installedApps.isEmpty()) {
+            isLoadingApps = true
+            appsFailed = false
         }
         // An update sends a burst of package changes: load once, after the last.
         if (installedApps.isNotEmpty()) delay(300)
@@ -378,18 +401,16 @@ fun MainScreenExpressive(
     fun isHomeScreen(pkg: String) = pkg in homeScreens
 
     BackHandler(enabled = filter != FILTER_ALL && !showSettings) { filter = FILTER_ALL }
-    // Composed after the page's own, so while apps are being picked Back ends that first.
-    BackHandler(enabled = picking && !showSettings) { pickingIn = null }
 
     /**
      * Which apps were locked, and when each was last used, as the list was read or BioKey came
-     * back (or a page was chosen, or Settings closed): the list's order and groups go by these,
-     * not by switches flipped since, so a row never moves under the finger ([AppOrder]). Null
-     * before the first look: the live state then.
+     * back (or a page was chosen, or Settings closed, or a bulk vault change ran): the list's
+     * order and groups go by these, not by switches flipped since, so a row never moves under the
+     * finger ([AppOrder]). Null before the first look: the live state then.
      */
     var lockedAtLoad by remember { mutableStateOf<Set<String>?>(null) }
     var lastUsed by remember { mutableStateOf(AppOrder.lastRead) }
-    LifecycleResumeEffect(installedApps, filter, showSettings) {
+    LifecycleResumeEffect(installedApps, filter, showSettings, bulkMutation) {
         lockedAtLoad = installedApps.mapNotNullTo(HashSet()) { app -> app.packageName.takeIf { isLocked(it) } }
         val job = scope.launch { lastUsed = withContext(Dispatchers.IO) { AppOrder.recentUse(context) } }
         onPauseOrDispose { job.cancel() }
@@ -399,7 +420,7 @@ fun MainScreenExpressive(
     // Once per package change (and once per process), not on every unlock. It runs after the
     // list's groups were taken ([lockedAtLoad]), so the apps it locks join "Locked" as it finishes:
     // they were never the owner's to see move. The owner's own switches stay where they were.
-    LaunchedEffect(autoSortProfiles, installedApps) {
+    LaunchedEffect(autoSortProfiles, installedApps, bulkMutation) {
         if (!autoSortProfiles) {
             InstalledAppsCache.autoSortedVersion = -1
             // Nothing to sort: the pass setup spoke of locked nothing.
@@ -422,14 +443,19 @@ fun MainScreenExpressive(
     val ordered = remember(installedApps, lockedAtLoad, lastUsed) { AppOrder.order(installedApps, ::wasLocked, lastUsed) }
 
     val matching = remember(ordered, searchQuery, filter, profiles) {
+        val needle = searchQuery.trim().lowercase(java.util.Locale.ROOT)
         ordered.filter { app ->
             (currentProfile == null || profileOf(app.packageName)?.id == currentProfile.id) &&
-                (searchQuery.isBlank() || app.label.contains(searchQuery.trim(), ignoreCase = true))
+                (needle.isEmpty() || needle in app.labelLower)
         }
     }
     // Grouped by what actually happened as the list was read: an app in a profile that's off is
     // under "Not locked". A switch flipped since moves nothing until BioKey is next opened.
-    val (lockedShown, unlockedShown) = remember(matching, lockedAtLoad, lockedApps, profiles) { matching.partition { wasLocked(it.packageName) } }
+    val liveLockedKey = if (lockedAtLoad == null) lockedApps else null
+    val liveProfilesKey = if (lockedAtLoad == null) profiles else null
+    val (lockedShown, unlockedShown) = remember(matching, lockedAtLoad, liveLockedKey, liveProfilesKey) {
+        matching.partition { wasLocked(it.packageName) }
+    }
     val appCountByProfile = remember(installedApps, profiles) {
         installedApps.mapNotNull { profileOf(it.packageName)?.id }.groupingBy { it }.eachCount()
     }
@@ -497,7 +523,8 @@ fun MainScreenExpressive(
     }
     fun isUnlockedNow(pkg: String) = PasswordManager.aliasesOf(pkg).any { it in unlockedNow }
     val unlockedNowApps = remember(unlockedNow, installedApps, lockedApps, profiles) {
-        installedApps.filter { isLocked(it.packageName) && isUnlockedNow(it.packageName) }
+        if (unlockedNow.isEmpty()) emptyList()
+        else installedApps.filter { isLocked(it.packageName) && isUnlockedNow(it.packageName) }
     }
 
     // What happened while the owner was away: failed unlocks, and protection switched off.
@@ -525,7 +552,7 @@ fun MainScreenExpressive(
      * leaves BioKey open, where the owner is.
      */
     fun lockAllNow(includeOwnApp: Boolean) {
-        Haptics.confirm(view)
+        Haptics.lock(view)
         val outcome = LockAllNow.run(context, includeOwnApp = includeOwnApp, reason = "locked from BioKey")
         val message = LockAllNow.message(context, outcome)
         // BioKey locked too (the status sheet's): its own lock comes straight up, and a message on
@@ -534,7 +561,7 @@ fun MainScreenExpressive(
         if (includeOwnApp) {
             android.widget.Toast.makeText(context.applicationContext, message, android.widget.Toast.LENGTH_SHORT).show()
         } else {
-            BioKeyMessages.show(message, Icons.Default.Lock)
+            BioKeyMessages.show(message, Icons.Rounded.Lock)
         }
     }
 
@@ -563,9 +590,9 @@ fun MainScreenExpressive(
 
     /** Ends one app's session: the others stay open. */
     fun lockOne(app: AppItem) {
-        Haptics.confirm(view)
+        Haptics.lock(view)
         LockStateTracker.lockPackage(app.packageName, "locked from BioKey")
-        BioKeyMessages.show(res.getString(R.string.home_app_locked, app.label), Icons.Default.Lock)
+        BioKeyMessages.show(res.getString(R.string.home_app_locked, app.label), Icons.Rounded.Lock)
     }
 
     /** The app's own switch; it stays in its profile either way. */
@@ -579,12 +606,12 @@ fun MainScreenExpressive(
             // "Unlocked" is kept for an app open right now: this is its lock taken off.
             // Its row stays under "Locked" while Undo is offered (it doesn't move under the finger),
             // then moves to "Not locked" as the message goes, unless Undo put the lock back.
+            val pkg = app.packageName
             BioKeyMessages.show(
-                res.getString(R.string.home_lock_removed, app.label), Icons.Default.LockOpen,
+                res.getString(R.string.home_lock_removed, app.label), Icons.Rounded.LockOpen,
                 actionLabel = res.getString(R.string.common_undo),
-                onAction = { vault.setAppLock(app.packageName, true) },
+                onAction = { vault.setAppLock(pkg, true) },
                 onGone = {
-                    val pkg = app.packageName
                     if (!lockedInVault(pkg)) lockedAtLoad = lockedAtLoad?.minus(pkg)
                 }
             )
@@ -608,8 +635,8 @@ fun MainScreenExpressive(
      * at once (nothing is under the finger: it was on the bar), and Undo puts their locks back and
      * brings them back to "Locked".
      */
-    fun switchOffPicked() {
-        val apps = installedApps.filter { it.packageName in picked && canSwitchOff(it.packageName) }
+    fun switchOffPicked(visiblePackages: Set<String>) {
+        val apps = installedApps.filter { it.packageName in visiblePackages && it.packageName in picked && canSwitchOff(it.packageName) }
         pickingIn = null
         picked.clear()
         if (apps.isEmpty()) return
@@ -623,10 +650,10 @@ fun MainScreenExpressive(
         val message = apps.singleOrNull()?.let { res.getString(R.string.home_lock_removed, it.label) }
             ?: res.getQuantityString(R.plurals.home_locks_removed, apps.size, apps.size)
         BioKeyMessages.show(
-            message, Icons.Default.LockOpen,
+            message, Icons.Rounded.LockOpen,
             actionLabel = res.getString(R.string.common_undo),
             onAction = {
-                for (app in apps) vault.setAppLock(app.packageName, true)
+                for (pkg in packages) vault.setAppLock(pkg, true)
                 lockedAtLoad = lockedAtLoad?.plus(packages)
             }
         )
@@ -642,8 +669,8 @@ fun MainScreenExpressive(
      * alone: its own switch kept, recorded where that leaves it locked less. One Undo puts them
      * all back.
      */
-    fun removePicked(profile: SecurityProfile) {
-        val apps = installedApps.filter { it.packageName in picked && profileOf(it.packageName)?.id == profile.id }
+    fun removePicked(profile: SecurityProfile, visiblePackages: Set<String>) {
+        val apps = installedApps.filter { it.packageName in visiblePackages && it.packageName in picked && profileOf(it.packageName)?.id == profile.id }
         pickingIn = null
         picked.clear()
         if (apps.isEmpty()) return
@@ -658,10 +685,12 @@ fun MainScreenExpressive(
                 ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.TAKEN_OUT, app.label, profile.name)
             }
         }
+        val movedPackages = apps.map { it.packageName }
+        val profileId = profile.id
         val message = apps.singleOrNull()?.let { res.getString(R.string.home_removed_from_profile, it.label, profile.name) }
             ?: res.getQuantityString(R.plurals.home_removed_apps_from_profile, apps.size, apps.size, profile.name)
-        BioKeyMessages.show(message, Icons.Default.RemoveCircleOutline, actionLabel = res.getString(R.string.common_undo)) {
-            for (app in apps) vault.moveAppToProfile(app.packageName, profile.id, switchOn = false)
+        BioKeyMessages.show(message, Icons.Rounded.RemoveCircleOutline, actionLabel = res.getString(R.string.common_undo)) {
+            for (pkg in movedPackages) vault.moveAppToProfile(pkg, profileId, switchOn = false)
         }
     }
 
@@ -672,13 +701,16 @@ fun MainScreenExpressive(
      * and while they're being picked a row is a checkbox: a tap picks it, its switch stands aside.
      */
     // A two-line row's height: its padding and its title's and second line's line heights.
+    val animateItems = animationsEnabled()
     val appRowHeight = with(density) {
         24.dp + (MaterialTheme.typography.bodyLarge.lineHeight.toDp() + MaterialTheme.typography.bodyMedium.lineHeight.toDp())
     }
     fun LazyListScope.appGroup(apps: List<AppItem>, showProfile: Boolean, pickableIn: SecurityProfile? = null, pickToSwitchOff: Boolean = false) {
         itemsIndexed(apps, key = { _, app -> app.packageName }, contentType = { _, _ -> CONTENT_APP }) { i, app ->
-            // On a profile's page the page (its card) says the profile, and whether it's off.
-            val profile = profileOf(app.packageName)?.takeIf { showProfile }
+            // On a profile's page the page (its card) says the profile, and whether it's off;
+            // keep [actualProfile] so the row's switch still disables when the profile is off.
+            val actualProfile = profileOf(app.packageName)
+            val profile = actualProfile?.takeIf { showProfile }
             // The lock stays on: it protects the app again as soon as the accessibility engine is back.
             val unwatched = isUnwatched(app)
             val homeScreen = isHomeScreen(app.packageName)
@@ -734,22 +766,16 @@ fun MainScreenExpressive(
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 leading = { AppIcon(app) },
-                // Outside a profile's page the row opens the app's options, as it always has. On
-                // All apps a locked app's row can start picking too; while picking, a row that
-                // can't be picked (its lock already off) does nothing.
-                onClick = if (pickableIn == null && !pickToSwitchOff) ({ overlays.optionsForPackage = app.packageName }) else null,
-                interaction = when {
-                    pickableIn == null && !pickToSwitchOff -> Modifier
-                    picking && pickable -> Modifier.toggleable(value = app.packageName in picked, role = Role.Checkbox) { togglePicked(app.packageName) }
-                    picking -> Modifier
-                    pickable -> Modifier.combinedClickable(
-                        onLongClickLabel = stringResource(R.string.home_pick_start_label),
-                        onLongClick = { startPicking(app.packageName) }
-                    ) { overlays.optionsForPackage = app.packageName }
-                    else -> Modifier.clickable { overlays.optionsForPackage = app.packageName }
-                },
+                // Material 3 Expressive SegmentedListItem: interactive shape morphing on press/pick,
+                // built-in long-press to start picking, and selected-pill morphing while picking.
+                onClick = if (!picking) ({ overlays.optionsForPackage = app.packageName }) else null,
+                onLongClick = if (!picking && pickable) ({ startPicking(app.packageName) }) else null,
+                onLongClickLabel = if (!picking && pickable) stringResource(R.string.home_pick_start_label) else null,
+                checked = if (picking && pickable) (app.packageName in picked) else null,
+                onCheckedChange = if (picking && pickable) ({ togglePicked(app.packageName) }) else null,
+                tintWhenSelected = true,
                 modifier = Modifier
-                    .animateItem()
+                    .then(if (animateItems) Modifier.animateItem() else Modifier)
                     .padding(horizontal = GroupInset)
                     .padding(top = if (i == 0) 0.dp else GroupGap)
                     // A row with one line is as tall as one with two, its line centred.
@@ -765,12 +791,13 @@ fun MainScreenExpressive(
                 // Its own TalkBack stop, so it says which app it locks. A home screen's can only
                 // be turned off. While its profile is off it shows off and can't be changed (the
                 // subtitle says why); its own choice comes back with the profile.
-                val profileOff = profile?.enabled == false
+                val profileOff = actualProfile?.enabled == false
                 val lockDescription = stringResource(R.string.home_lock_app_description, app.label)
-                Switch(
+                BioKeySwitch(
                     checked = isLocked(app.packageName),
                     onCheckedChange = { toggleLock(app, it) },
                     enabled = !profileOff && (!homeScreen || isOn(app.packageName)),
+                    checkedIcon = Icons.Rounded.Lock,
                     modifier = Modifier.semantics { contentDescription = lockDescription }
                 )
             }
@@ -915,7 +942,7 @@ fun MainScreenExpressive(
                     } else 96.dp
                 )
             ) {
-                item(key = "header") {
+                item(key = "header", contentType = "home_header") {
                     HomeHeader(
                         look = look,
                         animated = headerActive,
@@ -967,7 +994,7 @@ fun MainScreenExpressive(
                     ) {
                         SearchPill(searchQuery, onChange = { searchQuery = it }, modifier = Modifier.padding(horizontal = GroupInset))
                         val allChip: @Composable () -> Unit = {
-                            FilterChoice(stringResource(R.string.home_filter_all), Icons.Default.Apps, filter == FILTER_ALL) { choosePage(FILTER_ALL) }
+                            FilterChoice(stringResource(R.string.home_filter_all), Icons.Rounded.Apps, filter == FILTER_ALL) { choosePage(FILTER_ALL) }
                         }
                         val profileChip: @Composable (SecurityProfile) -> Unit = { profile ->
                             val apps = appCountByProfile[profile.id] ?: 0
@@ -992,8 +1019,12 @@ fun MainScreenExpressive(
                                 selected = false,
                                 onClick = { overlays.newProfileForPackage = null; overlays.showNewProfile = true },
                                 label = { Text(stringResource(R.string.profile_new)) },
-                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp.scaledWithText())) },
-                                shape = CircleShape
+                                shapes = FilterChipDefaults.shapes(
+                                    shape = RoundedCornerShape(12.dp),
+                                    selectedShape = CircleShape,
+                                    pressedShape = RoundedCornerShape(16.dp)
+                                ),
+                                leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp.scaledWithText())) }
                             )
                         }
                         if (wrapChips) {
@@ -1008,23 +1039,54 @@ fun MainScreenExpressive(
                                 newProfileChip()
                             }
                         } else {
+                            // Soft edge fade where chips continue off-screen so labels never slice sharply at the edge.
+                            val fadeStart by remember(chipState) { derivedStateOf { chipState.canScrollBackward } }
+                            val fadeEnd by remember(chipState) { derivedStateOf { chipState.canScrollForward } }
+                            val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                            val fadeLeft = if (isRtl) fadeEnd else fadeStart
+                            val fadeRight = if (isRtl) fadeStart else fadeEnd
                             LazyRow(
                                 state = chipState,
-                                modifier = Modifier.fillMaxWidth().testTag(CHIPS_TAG),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer {
+                                        compositingStrategy = if (fadeLeft || fadeRight) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                                    }
+                                    .drawWithCache {
+                                        val fadePx = 24.dp.toPx().coerceAtMost(size.width / 4f)
+                                        val leftBrush = Brush.horizontalGradient(0f to Color.Transparent, 1f to Color.Black, startX = 0f, endX = fadePx)
+                                        val rightBrush = Brush.horizontalGradient(0f to Color.Black, 1f to Color.Transparent, startX = size.width - fadePx, endX = size.width)
+                                        onDrawWithContent {
+                                            drawContent()
+                                            if (fadePx <= 0f) return@onDrawWithContent
+                                            if (fadeLeft) {
+                                                drawRect(leftBrush, size = Size(fadePx, size.height), blendMode = BlendMode.DstIn)
+                                            }
+                                            if (fadeRight) {
+                                                drawRect(
+                                                    rightBrush,
+                                                    topLeft = Offset(size.width - fadePx, 0f),
+                                                    size = Size(fadePx, size.height),
+                                                    blendMode = BlendMode.DstIn
+                                                )
+                                            }
+                                        }
+                                    }
+                                    .testTag(CHIPS_TAG),
                                 contentPadding = PaddingValues(start = GroupInset, end = GroupInset, top = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                item(key = FILTER_ALL) { allChip() }
-                                items(profiles, key = { it.id }) { profileChip(it) }
-                                item(key = "new_profile") { newProfileChip() }
+                                item(key = FILTER_ALL, contentType = "chip") { allChip() }
+                                items(profiles, key = { it.id }, contentType = { "chip" }) { profileChip(it) }
+                                item(key = "new_profile", contentType = "chip") { newProfileChip() }
                             }
                         }
                     }
                 }
-                if (pinned) stickyHeader(key = CONTROLS_KEY) { controls() } else item(key = CONTROLS_KEY) { controls() }
+                if (pinned) stickyHeader(key = CONTROLS_KEY, contentType = "controls") { controls() } else item(key = CONTROLS_KEY, contentType = "controls") { controls() }
 
                 if (currentProfile != null) {
-                    item(key = "profile_${currentProfile.id}") {
+                    item(key = "profile_${currentProfile.id}", contentType = "profile_card") {
                         ProfileCard(
                             profile = currentProfile,
                             appCount = appCountByProfile[currentProfile.id] ?: 0,
@@ -1037,7 +1099,7 @@ fun MainScreenExpressive(
                                     val id = currentProfile.id
                                     BioKeyMessages.show(
                                         res.getString(R.string.home_profile_switched_off, currentProfile.name),
-                                        Icons.Default.LockOpen,
+                                        Icons.Rounded.LockOpen,
                                         actionLabel = res.getString(R.string.common_undo)
                                     ) {
                                         vault.setProfileEnabled(id, true)
@@ -1053,7 +1115,13 @@ fun MainScreenExpressive(
 
                 when {
                     isLoadingApps -> item(key = "loading") {
-                        Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                        Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
+                            if (animationsEnabled()) {
+                                ContainedLoadingIndicator()
+                            } else {
+                                ContainedLoadingIndicator(progress = { 0.5f })
+                            }
+                        }
                     }
                     matching.isEmpty() -> item(key = "empty") {
                         EmptyState(
@@ -1064,18 +1132,19 @@ fun MainScreenExpressive(
                                 else -> stringResource(R.string.home_no_apps)
                             },
                             // A profile's card, just above, already has "Add apps".
-                            actionLabel = null,
-                            onAction = {}
+                            actionLabel = if (appsFailed) stringResource(R.string.common_try_again) else null,
+                            onAction = { if (appsFailed) loadRetry++ }
                         )
                     }
                     currentProfile != null -> {
                         item(key = "h_profile", contentType = CONTENT_HEADER) {
-                            Row {
+                            Row(if (animateItems) Modifier.animateItem() else Modifier) {
                                 SectionHeader(stringResource(R.string.home_apps_in_profile, currentProfile.name), Modifier.weight(1f).alignByBaseline())
                                 // A long press on an app does the same: this says it can be done.
                                 if (!picking) {
                                     TextButton(
                                         onClick = { startPicking() },
+                                        shapes = ButtonDefaults.shapes(),
                                         modifier = Modifier.alignByBaseline().padding(end = GroupInset + 4.dp)
                                     ) { Text(stringResource(R.string.home_pick_start)) }
                                 }
@@ -1096,6 +1165,7 @@ fun MainScreenExpressive(
                                     // Counted as they are now: a lock just taken off is off the count at once,
                                     // though its row waits for its message to go before it moves.
                                     stringResource(R.string.home_section_locked) + "$SEPARATOR${lockedShown.count { isLocked(it.packageName) }}$relock",
+                                    modifier = if (animateItems) Modifier.animateItem() else Modifier,
                                     // Right under the chips, as the other sections are under what's above them.
                                     top = SectionHeaderTopAfterChips,
                                     color = when {
@@ -1112,6 +1182,7 @@ fun MainScreenExpressive(
                             item(key = "h_unlocked", contentType = CONTENT_HEADER) {
                                 SectionHeader(
                                     stringResource(if (lockedShown.isEmpty()) R.string.home_choose_apps else R.string.common_not_locked),
+                                    modifier = if (animateItems) Modifier.animateItem() else Modifier,
                                     top = if (lockedShown.isEmpty()) SectionHeaderTopAfterChips else SectionHeaderTop
                                 )
                             }
@@ -1120,75 +1191,77 @@ fun MainScreenExpressive(
                         }
                     }
                 }
-                if (pinned) item(key = END_ROOM_KEY) { Spacer(Modifier.height(with(density) { roomShown.toDp() })) }
+                if (pinned) item(key = END_ROOM_KEY, contentType = "end_room") { Spacer(Modifier.height(with(density) { roomShown.toDp() })) }
             }
 
-            // Once the header has scrolled away, cards and rows would pass under the status bar's
-            // clock and icons: a band of the page's colour there, as behind the pinned search bar.
-            val headerGone by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
-            // A new page starts with its own band; it doesn't fade out the last page's band over its header.
-            val statusBandAnim = remember(listState) { androidx.compose.animation.core.Animatable(if (headerGone) 1f else 0f) }
-            LaunchedEffect(statusBandAnim, headerGone) { statusBandAnim.animateTo(if (headerGone) 1f else 0f) }
-            val statusBand = statusBandAnim.value
-            if (statusBand > 0f) {
-                val surface = MaterialTheme.colorScheme.surface
-                Spacer(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(with(density) { statusBarTop.toDp() })
-                        .drawBehind { drawRect(surface, alpha = statusBand) }
-                )
-            }
+            // Isolated in its own composable + draw phase so fading the band never recomposes MainScreenExpressive.
+            HomeStatusBand(listState = listState, statusBarTop = statusBarTop)
 
             // While apps are picked: how many, all or none, and taking them out of the profile or,
-            // on All apps, switching their locks off.
-            val pageApps = if (currentProfile != null) matching.map { it.packageName }
-                else (lockedShown + unlockedShown).map { it.packageName }.filter(::canSwitchOff)
-            val pickedHere = picked.count { it in pageApps }
-            AnimatedVisibility(
+            // on All apps, switching their locks off. Skipped entirely when not picking; O(1) lookup via HashSet.
+            val pageApps = if (!picking) emptyList()
+                else if (currentProfile != null) matching.map { it.packageName }
+                else (lockedShown + unlockedShown).mapNotNull { app -> app.packageName.takeIf(::canSwitchOff) }
+            val pageAppSet = if (pageApps.isEmpty()) emptySet() else pageApps.toHashSet()
+            val pickedHere = if (pageAppSet.isEmpty()) 0 else picked.count { it in pageAppSet }
+            // Compose 1.13 CapturedAnimatedVisibility keeps the last selected count during exit
+            // instead of flashing "0 selected" while the bar slides away.
+            CapturedAnimatedVisibility(
                 visible = picking,
                 modifier = Modifier.align(Alignment.BottomCenter),
                 enter = slideInVertically { it } + fadeIn(),
                 exit = slideOutVertically { it } + fadeOut()
             ) {
                 val profile = currentProfile
+                val toolbarColors = FloatingToolbarDefaults.vibrantFloatingToolbarColors()
                 Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shadowElevation = 6.dp,
+                    shape = FloatingToolbarDefaults.ContainerShape,
+                    color = toolbarColors.toolbarContainerColor,
+                    contentColor = toolbarColors.toolbarContentColor,
+                    shadowElevation = FloatingToolbarDefaults.ContainerExpandedElevation,
                     modifier = Modifier
                         .windowInsetsPadding(WindowInsets.navigationBars)
                         .padding(horizontal = GroupInset, vertical = 12.dp)
                         .widthIn(max = HomeColumnWidth)
                         .fillMaxWidth()
+                        .heightIn(min = FloatingToolbarDefaults.ContainerSize)
                         .onSizeChanged { pickBarHeight = it.height }
                 ) {
                     // On one row where there's room; otherwise the buttons go under the count, at the
                     // end, rather than the count breaking a letter to a line (narrow phones, large text).
                     PickBarLayout(Modifier.padding(start = 4.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { pickingIn = null }) {
-                            Icon(Icons.Default.Close, contentDescription = stringResource(R.string.home_pick_stop))
+                        IconButton(onClick = { pickingIn = null }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.home_pick_stop))
                         }
                         Text(
                             pluralStringResource(R.plurals.home_picked_count, pickedHere, pickedHere),
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleMediumEmphasized,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                         )
                     }
                     // The two buttons wrap too, at the end, where even they don't fit on one line.
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End), itemVerticalAlignment = Alignment.CenterVertically) {
                         val all = pageApps.isNotEmpty() && pickedHere == pageApps.size
-                        TextButton(onClick = {
-                            picked.removeAll(pageApps)
-                            if (!all) picked += pageApps
-                        }) { Text(stringResource(if (all) R.string.home_pick_none else R.string.home_pick_all)) }
+                        TextButton(
+                            onClick = {
+                                picked.removeAll(pageApps)
+                                if (!all) picked += pageApps
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                            colors = ButtonDefaults.textButtonColors(contentColor = toolbarColors.toolbarContentColor)
+                        ) { Text(stringResource(if (all) R.string.home_pick_none else R.string.home_pick_all)) }
                         if (profile != null) {
                             // Out of this profile, not unlocked: "Take out", as the record of it says.
                             val takeOut = stringResource(R.string.home_pick_remove_description, profile.name)
                             Button(
-                                onClick = { removePicked(profile) },
+                                onClick = { removePicked(profile, pageAppSet) },
+                                shapes = ButtonDefaults.shapes(),
                                 enabled = pickedHere > 0,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = toolbarColors.fabContainerColor,
+                                    contentColor = toolbarColors.fabContentColor
+                                ),
                                 modifier = Modifier.semantics { contentDescription = takeOut }
                             ) {
                                 Text(stringResource(R.string.home_pick_remove))
@@ -1196,8 +1269,13 @@ fun MainScreenExpressive(
                         } else {
                             val switchOff = stringResource(R.string.home_pick_switch_off_description)
                             Button(
-                                onClick = { switchOffPicked() },
+                                onClick = { switchOffPicked(pageAppSet) },
+                                shapes = ButtonDefaults.shapes(),
                                 enabled = pickedHere > 0,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = toolbarColors.fabContainerColor,
+                                    contentColor = toolbarColors.fabContentColor
+                                ),
                                 modifier = Modifier.semantics { contentDescription = switchOff }
                             ) {
                                 Text(stringResource(R.string.home_pick_switch_off))
@@ -1230,6 +1308,10 @@ fun MainScreenExpressive(
         }
     }
 
+    // Composed after Settings so in tablet two-pane mode Back dismisses active picking first,
+    // while on single-pane screens Settings' own back handler still runs when Settings is open.
+    BackHandler(enabled = picking && (!showSettings || twoPane)) { pickingIn = null }
+
     // ---- Sheets & dialogs ------------------------------------------------------------------
 
     HomeDialogs(
@@ -1260,7 +1342,8 @@ fun MainScreenExpressive(
         onPauseRequested = onPauseRequested,
         // A profile just made opens resting on the controls, as its chip would; one deleted goes back to the top.
         onFilterChange = { if (it == FILTER_ALL) filter = it else choosePage(it) },
-        onLockedByHand = ::explainIfFirst
+        onLockedByHand = ::explainIfFirst,
+        lockedByAndroid = lockedByAndroid
     )
 }
 
@@ -1352,4 +1435,26 @@ private fun PickBarLayout(modifier: Modifier = Modifier, content: @Composable ()
             }
         }
     }
+}
+
+/**
+ * Isolated status-bar scrim drawn in the draw phase so scrolling past the header and fading the
+ * band never recomposes [MainScreenExpressive].
+ */
+@Composable
+private fun HomeStatusBand(listState: LazyListState, statusBarTop: Int) {
+    if (statusBarTop <= 0) return
+    val showBand by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
+    val alpha = remember { Animatable(if (showBand) 1f else 0f) }
+    LaunchedEffect(showBand) { alpha.animateTo(if (showBand) 1f else 0f) }
+    val surface = MaterialTheme.colorScheme.surface
+    Spacer(
+        Modifier
+            .fillMaxWidth()
+            .height(with(LocalDensity.current) { statusBarTop.toDp() })
+            .drawBehind {
+                val a = alpha.value
+                if (a > 0f) drawRect(surface, alpha = a)
+            }
+    )
 }

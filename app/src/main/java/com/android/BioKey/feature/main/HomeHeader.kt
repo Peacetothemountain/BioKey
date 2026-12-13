@@ -19,32 +19,29 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GppMaybe
-import androidx.compose.material.icons.filled.NotificationsOff
-import androidx.compose.material.icons.filled.PauseCircle
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.rounded.GppMaybe
+import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -85,22 +82,17 @@ internal fun HomeHeader(
     /** Settings open beside home (tablets): its tile shows it's selected. Null where it opens over home. */
     settingsSelected: Boolean? = null
 ) {
-    // Where the header, its logo and its two labelled tiles are on screen: the
-    // constellation thins out round them, so no link cuts through the mark or a label.
-    var headerOrigin by remember { mutableStateOf(Offset.Zero) }
-    val quietZones = remember { mutableStateMapOf<Int, Rect>() }
-    Box(Modifier.onGloballyPositioned { headerOrigin = it.positionInRoot() }) {
+    // Bounds of the status tile, mark, and settings tile in the header's own local coordinates:
+    // scroll never shifts them relative to HomeHeader, eliminating per-pixel state writes and redraws.
+    val holder = remember { HeaderQuietHolder() }
+    holder.sidePadPx = sidePadPx
+    Box(Modifier.onGloballyPositioned { holder.headerCoords = it }) {
         HeaderMatrixDotsExpressive(
             Modifier
                 .matchParentSize()
                 .horizontalBleed(sidePadPx),
             animated = animated,
-            // Where the header is, read as the field is drawn: read here, every frame of a
-            // scroll (which moves it) would compose the whole header again.
-            quiet = {
-                val shift = headerOrigin - Offset(sidePadPx.toFloat(), 0f)
-                quietZones.values.map { it.translate(-shift) }
-            }
+            quiet = holder.quietProvider
         )
         Column(Modifier.statusBarsPadding()) {
             MainHeader(
@@ -110,9 +102,42 @@ internal fun HomeHeader(
                 onOpenStatus = onOpenStatus,
                 onOpenSettings = onOpenSettings,
                 settingsSelected = settingsSelected,
-                onPlaced = { part, bounds -> quietZones[part] = bounds }
+                onPlaced = holder.onPlaced
             )
         }
+    }
+}
+
+private class HeaderQuietHolder {
+    var headerCoords: LayoutCoordinates? = null
+    var sidePadPx: Int = 0
+    private val localZones = arrayOfNulls<Rect>(3)
+    private var cachedPad = -1
+    private var cachedList: List<Rect> = emptyList()
+
+    val onPlaced: (Int, LayoutCoordinates) -> Unit = { part, child ->
+        val header = headerCoords
+        if (header != null && header.isAttached && child.isAttached) {
+            val local = header.localBoundingBoxOf(child, clipBounds = false)
+            if (localZones[part] != local) {
+                localZones[part] = local
+                cachedPad = -1
+            }
+        }
+    }
+
+    val quietProvider: () -> List<Rect> = {
+        val pad = sidePadPx
+        if (cachedPad != pad) {
+            val shiftX = pad.toFloat()
+            val list = ArrayList<Rect>(3)
+            for (z in localZones) {
+                if (z != null) list.add(if (shiftX == 0f) z else z.translate(shiftX, 0f))
+            }
+            cachedList = list
+            cachedPad = pad
+        }
+        cachedList
     }
 }
 
@@ -146,6 +171,7 @@ internal fun shortWindow(): Boolean {
  * moving unless [animated] is false (the header covered). [compact] (a short window): the same
  * three, each tile's label beside its circle, the mark smaller, a row's height in all.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun MainHeader(
     status: ProtectionLook,
@@ -154,8 +180,8 @@ private fun MainHeader(
     onOpenSettings: () -> Unit,
     settingsSelected: Boolean? = null,
     compact: Boolean = false,
-    /** Where each part (0 status, 1 logo, 2 settings) is on screen. */
-    onPlaced: (part: Int, bounds: Rect) -> Unit = { _, _ -> }
+    /** Where each part (0 status, 1 logo, 2 settings) sits inside the header. */
+    onPlaced: (part: Int, coords: LayoutCoordinates) -> Unit = { _, _ -> }
 ) {
     val settings = stringResource(R.string.settings_title)
     if (compact) {
@@ -163,6 +189,8 @@ private fun MainHeader(
         return
     }
     val labelStyle = headerLabelStyle(status.shortLabel, settings)
+    val statusShape = if (status.action == null) MaterialShapes.Cookie9Sided.toShape() else RoundedCornerShape(20.dp)
+    val settingsShape = if (settingsSelected == true) CircleShape else RoundedCornerShape(22.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -170,12 +198,13 @@ private fun MainHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         HeaderTile(
-            modifier = Modifier.onGloballyPositioned { onPlaced(0, it.boundsInRoot()) },
+            modifier = Modifier.onGloballyPositioned { onPlaced(0, it) },
             icon = status.icon,
             label = status.shortLabel,
             labelStyle = labelStyle,
             container = status.container,
             content = status.content,
+            badgeShape = statusShape,
             contentDescription = stringResource(R.string.home_status_description, status.title),
             onClick = onOpenStatus
         )
@@ -187,17 +216,18 @@ private fun MainHeader(
                 Modifier
                     .height(104.dp)
                     .aspectRatio(1f / KeyMark.ASPECT)
-                    .onGloballyPositioned { onPlaced(1, it.boundsInRoot()) },
+                    .onGloballyPositioned { onPlaced(1, it) },
                 animated = animated
             )
         }
         HeaderTile(
-            modifier = Modifier.onGloballyPositioned { onPlaced(2, it.boundsInRoot()) },
-            icon = Icons.Default.Settings,
+            modifier = Modifier.onGloballyPositioned { onPlaced(2, it) },
+            icon = Icons.Rounded.Settings,
             label = settings,
             labelStyle = labelStyle,
             container = if (settingsSelected == true) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
             content = if (settingsSelected == true) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+            badgeShape = settingsShape,
             contentDescription = settings,
             selected = settingsSelected,
             onClick = onOpenSettings
@@ -207,8 +237,9 @@ private fun MainHeader(
 
 /**
  * The header in a short window: status at the start, the mark centred, Settings at the end, each
- * tile a circle with its label beside it, so the whole header is about a row high.
+ * tile a badge with its label beside it, so the whole header is about a row high.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun CompactHeader(
     status: ProtectionLook,
@@ -217,8 +248,10 @@ private fun CompactHeader(
     onOpenStatus: () -> Unit,
     onOpenSettings: () -> Unit,
     settingsSelected: Boolean?,
-    onPlaced: (part: Int, bounds: Rect) -> Unit
+    onPlaced: (part: Int, coords: LayoutCoordinates) -> Unit
 ) {
+    val statusShape = if (status.action == null) MaterialShapes.Cookie9Sided.toShape() else RoundedCornerShape(16.dp)
+    val settingsShape = if (settingsSelected == true) CircleShape else RoundedCornerShape(16.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -228,11 +261,12 @@ private fun CompactHeader(
         // Equal shares either side, so the mark stays centred whatever the labels' lengths.
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
             CompactHeaderTile(
-                modifier = Modifier.onGloballyPositioned { onPlaced(0, it.boundsInRoot()) },
+                modifier = Modifier.onGloballyPositioned { onPlaced(0, it) },
                 icon = status.icon,
                 label = status.shortLabel,
                 container = status.container,
                 content = status.content,
+                badgeShape = statusShape,
                 contentDescription = stringResource(R.string.home_status_description, status.title),
                 onClick = onOpenStatus
             )
@@ -242,16 +276,17 @@ private fun CompactHeader(
                 .padding(horizontal = 16.dp)
                 .height(64.dp)
                 .aspectRatio(1f / KeyMark.ASPECT)
-                .onGloballyPositioned { onPlaced(1, it.boundsInRoot()) },
+                .onGloballyPositioned { onPlaced(1, it) },
             animated = animated
         )
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
             CompactHeaderTile(
-                modifier = Modifier.onGloballyPositioned { onPlaced(2, it.boundsInRoot()) },
-                icon = Icons.Default.Settings,
+                modifier = Modifier.onGloballyPositioned { onPlaced(2, it) },
+                icon = Icons.Rounded.Settings,
                 label = settings,
                 container = if (settingsSelected == true) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                 content = if (settingsSelected == true) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                badgeShape = settingsShape,
                 contentDescription = settings,
                 selected = settingsSelected,
                 onClick = onOpenSettings
@@ -260,13 +295,15 @@ private fun CompactHeader(
     }
 }
 
-/** [HeaderTile] laid out across: the circle, its label beside it; the whole pill is the touch target. */
+/** [HeaderTile] laid out across: the badge, its label beside it; the whole pill is the touch target. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun CompactHeaderTile(
     icon: ImageVector,
     label: String,
     container: Color,
     content: Color,
+    badgeShape: Shape,
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -288,8 +325,8 @@ private fun CompactHeaderTile(
         Box(
             modifier = Modifier
                 .size(48.dp.scaledWithText())
-                .background(container, CircleShape)
-                .then(if (selected == true) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
+                .background(container, badgeShape)
+                .then(if (selected == true) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, badgeShape) else Modifier),
             contentAlignment = Alignment.Center
         ) {
             Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(24.dp.scaledWithText()))
@@ -297,7 +334,7 @@ private fun CompactHeaderTile(
         Spacer(Modifier.width(10.dp))
         Text(
             label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelLargeEmphasized,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -307,13 +344,14 @@ private fun CompactHeaderTile(
 }
 
 /**
- * The header tiles' label style: labelLarge, made smaller only as far as both [labels] need to
+ * The header tiles' label style: labelLargeEmphasized, made smaller only as far as both [labels] need to
  * fit a tile on one line (large text would otherwise break "Protected" mid-word), and the same
  * for both, so they never look mismatched.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun headerLabelStyle(vararg labels: String): TextStyle {
-    val base = MaterialTheme.typography.labelLarge
+    val base = MaterialTheme.typography.labelLargeEmphasized
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val width = with(density) { (HeaderTileWidth - 8.dp).roundToPx() }
@@ -332,7 +370,7 @@ private val HeaderTileBaseWidth = 84.dp
 private val HeaderTileWidth: Dp
     @Composable get() = HeaderTileBaseWidth * LocalDensity.current.fontScale.coerceIn(1f, 1.4f)
 
-/** A circle around an icon, with its label underneath; the whole column is the touch target. */
+/** An expressive badge around an icon, with its label underneath; the whole column is the touch target. */
 @Composable
 private fun HeaderTile(
     icon: ImageVector,
@@ -341,6 +379,7 @@ private fun HeaderTile(
     labelStyle: TextStyle,
     container: Color,
     content: Color,
+    badgeShape: Shape,
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -363,11 +402,11 @@ private fun HeaderTile(
         Box(
             modifier = Modifier
                 .size(64.dp.scaledWithText())
-                .background(container, CircleShape)
-                .then(if (selected == true) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
+                .background(container, badgeShape)
+                .then(if (selected == true) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, badgeShape) else Modifier),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(32.dp.scaledWithText()))
+            Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(30.dp.scaledWithText()))
         }
         Spacer(Modifier.height(8.dp))
         Text(
@@ -410,31 +449,31 @@ internal fun protectionLook(
         // Locked apps open without a check here too: the same colours as off.
         mode == ProtectionEngine.Mode.NEEDS_COMPATIBILITY_SETUP -> ProtectionLook(
             // Off in effect, and said as off: the body names the cause and the fix.
-            colors.errorContainer, colors.onErrorContainer, Icons.Default.GppMaybe, stringResource(R.string.home_off_short),
+            colors.errorContainer, colors.onErrorContainer, Icons.Rounded.GppMaybe, stringResource(R.string.home_off_short),
             stringResource(R.string.alert_off_title),
             stringResource(R.string.home_needs_compat_body),
             stringResource(R.string.home_needs_compat_action)
         )
         mode == ProtectionEngine.Mode.OFF -> ProtectionLook(
-            colors.errorContainer, colors.onErrorContainer, Icons.Default.Warning, stringResource(R.string.home_off_short),
+            colors.errorContainer, colors.onErrorContainer, Icons.Rounded.Warning, stringResource(R.string.home_off_short),
             stringResource(R.string.alert_off_title), stringResource(R.string.home_off_body), stringResource(R.string.common_turn_on)
         )
         // Switched on, but not running (it crashed): saying "Protected" here would be the one lie that matters.
         mode == ProtectionEngine.Mode.ACCESSIBILITY_NOT_RUNNING -> ProtectionLook(
-            colors.errorContainer, colors.onErrorContainer, Icons.Default.Warning, stringResource(R.string.home_not_running_short),
+            colors.errorContainer, colors.onErrorContainer, Icons.Rounded.Warning, stringResource(R.string.home_not_running_short),
             stringResource(R.string.home_not_running_title),
             stringResource(R.string.home_not_running_body),
             stringResource(R.string.home_not_running_action)
         )
         !enabled -> ProtectionLook(
-            colors.tertiaryContainer, colors.onTertiaryContainer, Icons.Default.PauseCircle, stringResource(R.string.common_paused),
+            colors.tertiaryContainer, colors.onTertiaryContainer, Icons.Rounded.PauseCircle, stringResource(R.string.common_paused),
             // One family with "On" and "Protection is on": until when is the body's to say.
             stringResource(R.string.home_protection_paused),
             pausedBody(context, pausedUntil),
             stringResource(R.string.home_resume_protection)
         )
         else -> ProtectionLook(
-            colors.primaryContainer, colors.onPrimaryContainer, Icons.Default.VerifiedUser, stringResource(R.string.home_protected),
+            colors.primaryContainer, colors.onPrimaryContainer, Icons.Rounded.VerifiedUser, stringResource(R.string.home_protected),
             stringResource(R.string.home_protected_title),
             apps + SEPARATOR + stringResource(defaultTimeout.relockPhraseRes).lowercase() +
                 (if (mode == ProtectionEngine.Mode.COMPATIBILITY) "\n" + stringResource(R.string.home_protected_compat) else "") +

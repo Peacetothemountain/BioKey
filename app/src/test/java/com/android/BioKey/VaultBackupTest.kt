@@ -84,7 +84,9 @@ class VaultBackupTest {
         val fresh = freshVault()
         assertFalse(fresh.isAppLocked("com.example.chat"))
 
+        val versionBefore = fresh.bulkMutationVersion.value
         fresh.restoreState(VaultBackup.open(file, password))
+        assertEquals(versionBefore + 1, fresh.bulkMutationVersion.value)
         assertTrue(fresh.isAppLocked("com.example.chat"))
         assertFalse(fresh.isAppLocked("com.example.bank"))
         assertEquals(SecurityProfile.PRESET_FINANCE, fresh.profileOf("com.example.bank")?.id)

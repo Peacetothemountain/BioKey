@@ -14,21 +14,23 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
-import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.maxLengthReject
 import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Text
@@ -78,6 +80,7 @@ import com.android.BioKey.ui.theme.KeyboardSafeDialog
 import com.android.BioKey.ui.theme.keepInViewWhileFocused
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
+import com.android.BioKey.core.bestEffort
 
 /*
  * The passphrase asked for in place of a face or fingerprint before a change that removes
@@ -129,6 +132,7 @@ internal fun PassphraseConfirmDialog(state: PassphraseConfirmState, onSubmit: (C
  * goes (overwritten first) when the dialog closes. Never autofilled, saved, suggested, learned,
  * copied or restored, as on the lock screen.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun PassphraseConfirmContent(state: PassphraseConfirmState, title: String, onSubmit: (CharArray) -> Unit, onDismiss: () -> Unit) {
     val res = LocalResources.current
@@ -154,7 +158,7 @@ private fun PassphraseConfirmContent(state: PassphraseConfirmState, title: Strin
     /** Nothing typed or pasted goes in while a check runs or tries are paused (as on the lock screens); wiping passes. */
     val holding by rememberUpdatedState(!enabled)
     val holdInput = remember {
-        InputTransformation.maxLength(OwnerPassphrase.MAX_LENGTH)
+        InputTransformation.maxLengthReject(OwnerPassphrase.MAX_LENGTH)
             .then(PassphraseCountsAsUse)
             .then(InputTransformation { if (holding) revertAllChanges() })
     }
@@ -229,7 +233,7 @@ private fun PassphraseConfirmContent(state: PassphraseConfirmState, title: Strin
     // On opening, and whenever the field comes back (a check done, a wait over): focused, keyboard
     // up. Held (a check, a wait), it keeps focus and refuses what's typed, so the keyboard stays.
     LaunchedEffect(enabled) {
-        runCatching { focus.requestFocus() }
+        bestEffort { focus.requestFocus() }
         if (enabled) keyboard?.show()
     }
 
@@ -239,14 +243,14 @@ private fun PassphraseConfirmContent(state: PassphraseConfirmState, title: Strin
     KeyboardSafeDialog(
         // Not while a check runs: its answer must find the dialog it was asked from.
         onDismissRequest = { if (!state.busy) onDismiss() },
-        icon = { Icon(Icons.Default.Key, contentDescription = null) },
+        icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
         title = { PassphraseDialogTitle(title) },
         busy = busy,
         confirmButton = {
-            TextButton(onClick = { submit() }, enabled = canSubmit) { Text(stringResource(R.string.passphrase_confirm_button)) }
+            TextButton(onClick = { submit() }, enabled = canSubmit, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.passphrase_confirm_button)) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.prompt_cancel)) }
+            TextButton(onClick = onDismiss, enabled = !busy, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) }
         }
     ) {
         Text(stringResource(R.string.passphrase_confirm_text))
@@ -269,7 +273,7 @@ private fun PassphraseConfirmContent(state: PassphraseConfirmState, title: Strin
                     ),
                     // Done with nothing typed (or while a check runs) does nothing, and keeps the keyboard.
                     onKeyboardAction = KeyboardActionHandler { submit() },
-                    shape = CircleShape,
+                    shape = MaterialTheme.shapes.large,
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(focus)
@@ -355,11 +359,12 @@ internal fun PassphraseFieldLine(text: String, isError: Boolean, spoken: String 
  * ([enabled]): a field turned off for a check would otherwise hand its focus to the eye, which then
  * shows it as focused though the owner never went there.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PassphraseEye(shown: Boolean, enabled: Boolean, onToggle: () -> Unit, @StringRes show: Int = R.string.passphrase_show, @StringRes hide: Int = R.string.passphrase_hide) {
-    IconButton(onClick = onToggle, enabled = enabled) {
+    IconButton(onClick = onToggle, enabled = enabled, shapes = IconButtonDefaults.shapes()) {
         Icon(
-            if (shown) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+            if (shown) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
             contentDescription = stringResource(if (shown) hide else show)
         )
     }

@@ -8,15 +8,17 @@ import com.android.BioKey.core.data.AppText
  * The words of Android's own App lock prompt ([SystemAppLock]), as Android has them in the phone's
  * language: "This app is protected with app lock" ([oneApp]), beside the app's name and icon, or,
  * with several locked apps on screen at once, "X and Y are protected with app lock" ([twoApps],
- * [threeApps]). Read from Android's own resources ([fromSystem]), so they match the prompt in any
- * language; a prompt with none of them isn't Android's App lock prompt.
+ * [threeApps], [fourOrMoreApps]). Read from Android's own resources ([fromSystem]), so they match
+ * the prompt in any language; a prompt with none of them isn't Android's App lock prompt.
  */
 internal class SystemAppLockPrompt(
     oneApp: String,
     twoApps: String? = null,
     threeApps: String? = null,
     /** The prompt's own title ("Verify it's you"): what Android calls its window too. */
-    title: String? = null
+    title: String? = null,
+    /** ICU plural format naming the first three apps when 4+ locked apps are on screen at once. */
+    fourOrMoreApps: String? = null
 ) {
 
     private val oneApp = AppText.cleanLabel(oneApp, 256)
@@ -39,7 +41,8 @@ internal class SystemAppLockPrompt(
                 one,
                 words("locked_app_biometric_prompt_desc_two_apps"),
                 words("locked_app_biometric_prompt_desc_three_apps"),
-                words("biometric_dialog_default_title")
+                words("biometric_dialog_default_title"),
+                words("locked_app_biometric_prompt_desc_four_or_more_apps")
             )
         }.getOrNull()
 
@@ -56,9 +59,76 @@ internal class SystemAppLockPrompt(
             val parts = cleaned.split(place).map { Regex.escape(it) }
             return Regex(parts.joinToString("(.+?)")) to order
         }
+
+        /**
+         * Patterns for Android's ICU plural 4+ apps string (`{count, plural, =1 {{app1}, {app2},
+         * {app3}, and # other app ...} other {...}}`), capturing only the explicitly named apps
+         * in their numbered order. Unnamed extra apps behind `#` are never attributed.
+         */
+        internal fun pluralPatternsOf(format: String): List<Pair<Regex, List<Int>>> {
+            val trimmed = format.trim()
+            if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return emptyList()
+            // Skip `{count, plural,` to the branch list.
+            var commas = 0
+            var depth = 0
+            var pos = 0
+            while (pos < trimmed.length) {
+                when (trimmed[pos]) {
+                    '{' -> depth++
+                    '}' -> depth--
+                    ',' -> if (depth == 1 && ++commas == 2) {
+                        pos++
+                        break
+                    }
+                }
+                pos++
+            }
+            if (commas < 2) return emptyList()
+            val token = Regex("\\{app(\\d+)\\}|#|\\{count\\}")
+            val seen = HashSet<Pair<String, List<Int>>>()
+            val result = ArrayList<Pair<Regex, List<Int>>>()
+            while (pos < trimmed.length) {
+                while (pos < trimmed.length && trimmed[pos] != '{' && trimmed[pos] != '}') pos++
+                if (pos >= trimmed.length || trimmed[pos] == '}') break
+                val start = pos + 1
+                var branchDepth = 1
+                pos++
+                while (pos < trimmed.length && branchDepth > 0) {
+                    when (trimmed[pos]) {
+                        '{' -> branchDepth++
+                        '}' -> branchDepth--
+                    }
+                    pos++
+                }
+                if (branchDepth != 0) break
+                val body = AppText.cleanLabel(trimmed.substring(start, pos - 1).replace("''", "'"), 256)
+                val order = ArrayList<Int>()
+                val sb = StringBuilder()
+                var last = 0
+                for (m in token.findAll(body)) {
+                    sb.append(Regex.escape(body.substring(last, m.range.first)))
+                    val appIndex = m.groupValues[1]
+                    if (appIndex.isNotEmpty()) {
+                        sb.append("(.+?)")
+                        order += appIndex.toInt()
+                    } else {
+                        sb.append("\\p{Nd}+")
+                    }
+                    last = m.range.last + 1
+                }
+                if (order.isEmpty()) continue
+                sb.append(Regex.escape(body.substring(last)))
+                val pattern = sb.toString()
+                if (seen.add(pattern to order)) result += Regex(pattern) to order
+            }
+            return result
+        }
     }
 
-    private val forms = listOfNotNull(twoApps, threeApps).mapNotNull(::patternOf)
+    // Most-specific forms first: "A, B, C, and 1 other app..." and "A, B, and C..." would
+    // otherwise be matched loosely by the shorter "A and B..." pattern.
+    private val forms = fourOrMoreApps?.let(::pluralPatternsOf).orEmpty() +
+        listOfNotNull(threeApps, twoApps).mapNotNull(::patternOf)
 
     /**
      * Whether a window titled [windowTitle] is a biometric prompt's (SystemUI's own name for it,

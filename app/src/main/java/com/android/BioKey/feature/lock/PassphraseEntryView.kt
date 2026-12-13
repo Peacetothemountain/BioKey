@@ -150,12 +150,21 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
         // As BioKey's own lock's field (Material's bodyLarge in a 16dp margin top and bottom): it
         // grows with large text the same way, never shorter than 56dp.
         lineHeight = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 24f, resources.displayMetrics).toInt()
-        setPadding(dp(24), dp(16), dp(52), dp(16))
+        setPaddingRelative(dp(24), dp(16), dp(52), dp(16))
         filterTouchesWhenObscured = true
         WindowProtection.hideFromNonToolAccessibilityServices(this)
     }
 
     private var revealed = false
+    private val visibilityIcon by lazy(LazyThreadSafetyMode.NONE) { IconDrawable(VISIBILITY, dp(24)) }
+    private val visibilityOffIcon by lazy(LazyThreadSafetyMode.NONE) { IconDrawable(VISIBILITY_OFF, dp(24)) }
+    private val fieldBoxBackground = GradientDrawable().apply { cornerRadius = dp(28).toFloat() }
+    private var lastFieldFill = 0
+    private var lastFieldStrokeWidth = -1
+    private var lastFieldStrokeColor = 0
+    private var lastEnabledPalette: LockCoverView.Palette? = null
+    private var lastCanSubmit: Boolean? = null
+    private var lastOpen: Boolean? = null
 
     private val eye = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER
@@ -172,6 +181,7 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
 
     /** The pill the field and eye sit in: its outline thickens and takes the scheme's colour with focus, or an error. */
     private val fieldBox = FrameLayout(context).apply {
+        background = fieldBoxBackground
         // As tall as the field's text needs, never under 56dp.
         field.minHeight = dp(56)
         addView(field, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL))
@@ -231,6 +241,7 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
         text = context.getString(R.string.lock_screen_unlock)
         LockCoverView.styleAsPrimaryLabel(this)
         gravity = Gravity.CENTER
+        minHeight = dp(56)
         isClickable = true
         isFocusable = true
         filterTouchesWhenObscured = true
@@ -244,6 +255,7 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
         LockCoverView.styleAsSecondaryLabel(this)
         gravity = Gravity.CENTER
         minWidth = dp(88)
+        minHeight = dp(48)
         setPadding(dp(16), 0, dp(16), 0)
         isClickable = true
         isFocusable = true
@@ -318,16 +330,16 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
             submitButton.setPadding(dp(24), 0, dp(24), 0)
             // 8dp above and below the words, not 16: at large text the room above the keyboard
             // is short (never under 56dp all the same, so at usual sizes it's as upright).
-            field.setPadding(dp(24), dp(8), dp(52), dp(8))
+            field.setPaddingRelative(dp(24), dp(8), dp(52), dp(8))
             // In the order they're read: what's locked, the field, its line, Back, Unlock.
             for (view in listOf(title, fieldBox, noteBox, backButton, submitButton)) row.addView(view)
             addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         } else {
             title.visibility = GONE
             submitButton.minWidth = 0
-            submitButton.setPadding(0, 0, 0, 0)
+            submitButton.setPadding(dp(16), 0, dp(16), 0)
             row.placeLine(wide = false)
-            field.setPadding(dp(24), dp(16), dp(52), dp(16))
+            field.setPaddingRelative(dp(24), dp(16), dp(52), dp(16))
             fieldGroup.addView(fieldBox, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             fieldGroup.addView(noteBox, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
@@ -335,8 +347,8 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
                 rightMargin = dp(16)
             })
             column.addView(fieldGroup, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            column.addView(submitButton, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(12) })
-            column.addView(backButton, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(48)).apply { topMargin = dp(8) })
+            column.addView(submitButton, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
+            column.addView(backButton, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
             addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         // Wherever the focus was, it stays in the field (the views were taken out and put back).
@@ -367,7 +379,9 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
         fun placeLine(wide: Boolean) {
             this.wide = wide
             val gravity = if (wide) Gravity.START or Gravity.TOP else Gravity.CENTER
-            for (view in listOf(note, noteRoom, spoken)) if (view.gravity != gravity) view.gravity = gravity
+            if (note.gravity != gravity) note.gravity = gravity
+            if (noteRoom.gravity != gravity) noteRoom.gravity = gravity
+            if (spoken.gravity != gravity) spoken.gravity = gravity
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -375,13 +389,15 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
             val loose = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
             fun exactly(v: Int) = MeasureSpec.makeMeasureSpec(v.coerceAtLeast(0), MeasureSpec.EXACTLY)
             title.measure(MeasureSpec.makeMeasureSpec(minOf(dp(COMPACT_TITLE_MAX_DP), width), MeasureSpec.AT_MOST), loose)
-            backButton.measure(loose, exactly(dp(48)))
+            backButton.measure(loose, loose)
             // As wide as the wider of its two words, so nothing moves as a check starts or ends.
-            val words = listOf(R.string.lock_screen_unlock, R.string.lock_passphrase_checking)
-                .maxOf { submitButton.paint.measureText(context.getString(it)) }
+            val words = maxOf(
+                submitButton.paint.measureText(context.getString(R.string.lock_screen_unlock)),
+                submitButton.paint.measureText(context.getString(R.string.lock_passphrase_checking))
+            )
             val least = maxOf(dp(120), ceil(words).toInt() + submitButton.paddingLeft + submitButton.paddingRight)
             if (submitButton.minWidth != least) submitButton.minWidth = least
-            submitButton.measure(loose, exactly(dp(56)))
+            submitButton.measure(loose, loose)
             val gap = dp(8)
             val lineGap = dp(8)
             val leastGap = dp(2)
@@ -395,19 +411,32 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
             fieldTop = ((sides - fieldHigh) / 2).coerceAtLeast(0)
             // Where the line can go, narrowest first: its x and width. (Its alignment doesn't
             // change its height, so it's set once the choice is made: a measure never asks for another.)
-            val spans = listOf(fieldX + margin to fieldWidth - 2 * margin, fieldX + margin to width - fieldX - margin, 0 to width)
-            var chosen = spans.lastIndex
-            for (i in spans.indices) {
-                noteBox.measure(exactly(spans[i].second), loose)
+            val span0X = fieldX + margin
+            val span0W = fieldWidth - 2 * margin
+            val span1X = fieldX + margin
+            val span1W = width - fieldX - margin
+            var chosen = 2
+            var chosenX = 0
+            for (i in 0..2) {
+                val spanW = when (i) {
+                    0 -> span0W
+                    1 -> span1W
+                    else -> width
+                }
+                noteBox.measure(exactly(spanW), loose)
                 val under = if (i == 0) lineGap else leastGap
                 if (maxOf(fieldTop + fieldHigh + under + noteBox.measuredHeight, fieldTop + (fieldHigh + sides) / 2) <= room) {
                     chosen = i
+                    chosenX = when (i) {
+                        0 -> span0X
+                        1 -> span1X
+                        else -> 0
+                    }
                     break
                 }
             }
-            if (chosen != spans.lastIndex) noteBox.measure(exactly(spans[chosen].second), loose)
             placeLine(wide = chosen > 0)
-            lineX = spans[chosen].first
+            lineX = chosenX
             // Widened, the gap under the field goes before anything else does.
             gapUnder = if (!wide) lineGap else (room.toLong() - fieldTop - fieldHigh - noteBox.measuredHeight).coerceIn(leastGap.toLong(), lineGap.toLong()).toInt()
             val high = maxOf(fieldTop + fieldHigh + gapUnder + noteBox.measuredHeight, fieldTop + (fieldHigh + sides) / 2)
@@ -667,19 +696,27 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
         val canSubmit = open && (field.text?.isNotEmpty() == true)
         submitButton.isEnabled = canSubmit
         val p = palette
-        if (canSubmit) {
-            submitButton.setTextColor(p.onPrimary)
-            submitButton.background = ripple(p.primary, p.onPrimary)
-        } else {
-            // Material's disabled button: the surface's own text colour, faint, on a fainter pill.
-            submitButton.setTextColor(withAlpha(p.onSurface, 0.38f))
-            submitButton.background = ripple(withAlpha(p.onSurface, 0.12f), p.onSurface)
+        val paletteChanged = lastEnabledPalette !== p
+        if (paletteChanged || lastCanSubmit != canSubmit) {
+            lastCanSubmit = canSubmit
+            if (canSubmit) {
+                submitButton.setTextColor(p.onPrimary)
+                submitButton.background = ripple(p.primary, p.onPrimary)
+            } else {
+                // Material's disabled button: the surface's own text colour, faint, on a fainter pill.
+                submitButton.setTextColor(withAlpha(p.onSurface, 0.38f))
+                submitButton.background = ripple(withAlpha(p.onSurface, 0.12f), p.onSurface)
+            }
         }
-        // Material's disabled field, as BioKey's own lock draws it: the words and the eye faint.
-        val faint = withAlpha(p.onSurface, 0.38f)
-        field.setTextColor(if (open) p.onSurface else faint)
-        field.setHintTextColor(if (open) p.onSurfaceVariant else faint)
-        eye.imageTintList = ColorStateList.valueOf(if (open) p.onSurfaceVariant else faint)
+        if (paletteChanged || lastOpen != open) {
+            lastOpen = open
+            // Material's disabled field, as BioKey's own lock draws it: the words and the eye faint.
+            val faint = withAlpha(p.onSurface, 0.38f)
+            field.setTextColor(if (open) p.onSurface else faint)
+            field.setHintTextColor(if (open) p.onSurfaceVariant else faint)
+            eye.imageTintList = ColorStateList.valueOf(if (open) p.onSurfaceVariant else faint)
+        }
+        lastEnabledPalette = p
         updateOutline()
     }
 
@@ -693,10 +730,15 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
             else -> dp(1) to p.outline
         }
         outlineForTests = color
-        fieldBox.background = GradientDrawable().apply {
-            cornerRadius = dp(28).toFloat()
-            setColor(Color.TRANSPARENT)
-            setStroke(width, color)
+        val fill = withAlpha(p.surfaceContainer, 0.72f)
+        if (fill != lastFieldFill) {
+            lastFieldFill = fill
+            fieldBoxBackground.setColor(fill)
+        }
+        if (width != lastFieldStrokeWidth || color != lastFieldStrokeColor) {
+            lastFieldStrokeWidth = width
+            lastFieldStrokeColor = color
+            fieldBoxBackground.setStroke(width, color)
         }
     }
 
@@ -706,7 +748,7 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
         val selection = field.selectionEnd.coerceAtLeast(0)
         field.transformationMethod = if (show) null else PasswordTransformationMethod.getInstance()
         if (selection <= (field.text?.length ?: 0)) field.setSelection(selection)
-        eye.setImageDrawable(IconDrawable(if (show) VISIBILITY_OFF else VISIBILITY, dp(24)))
+        eye.setImageDrawable(if (show) visibilityOffIcon else visibilityIcon)
         eye.contentDescription = context.getString(if (show) R.string.passphrase_hide else R.string.passphrase_show)
     }
 
@@ -826,6 +868,7 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
     private class IconDrawable(pathData: String, private val sizePx: Int) : Drawable() {
         private val source = PathParser.createPathFromPathData(pathData)
         private val path = Path()
+        private val matrix = Matrix()
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private var tint: ColorStateList? = null
 
@@ -834,10 +877,9 @@ internal class PassphraseEntryView(context: Context) : ScrollView(context) {
 
         override fun onBoundsChange(bounds: android.graphics.Rect) {
             path.reset()
-            source.transform(Matrix().apply {
-                setScale(bounds.width() / 24f, bounds.height() / 24f)
-                postTranslate(bounds.left.toFloat(), bounds.top.toFloat())
-            }, path)
+            matrix.setScale(bounds.width() / 24f, bounds.height() / 24f)
+            matrix.postTranslate(bounds.left.toFloat(), bounds.top.toFloat())
+            source.transform(matrix, path)
         }
 
         override fun draw(canvas: Canvas) {

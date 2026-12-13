@@ -267,17 +267,16 @@ object UnlockAttempts {
     /** Which of BioKey's alert channels is muted, if one is: its settings page is what to open. */
     fun mutedChannel(context: Context): String? {
         val nm = context.getSystemService(NotificationManager::class.java)
-        return listOf(CHANNEL_ID, ProtectionAlerts.CHANNEL_ID).firstOrNull { nm.getNotificationChannel(it)?.importance == NotificationManager.IMPORTANCE_NONE }
+        if (nm.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return CHANNEL_ID
+        if (nm.getNotificationChannel(ProtectionAlerts.CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return ProtectionAlerts.CHANNEL_ID
+        return null
     }
 
     /**
      * BioKey's notifications are allowed, but its security-activity or protection-alert channel is
      * switched off in Android's settings: home says so. (All of them off is home's "Alerts are off" row.)
      */
-    fun channelMuted(context: Context): Boolean {
-        val nm = context.getSystemService(NotificationManager::class.java)
-        return listOf(CHANNEL_ID, ProtectionAlerts.CHANNEL_ID).any { nm.getNotificationChannel(it)?.importance == NotificationManager.IMPORTANCE_NONE }
-    }
+    fun channelMuted(context: Context): Boolean = mutedChannel(context) != null
 
     /** Drops what's seen and past its time; BioKey's home screen calls this as it shows them. */
     fun prune(context: Context) {
@@ -406,6 +405,11 @@ object UnlockAttempts {
      */
     fun onUserPresent(context: Context) {
         val p = load(context) ?: return
+        ProtectionGaps.load(context)
+        val seen = p.getLong(KEY_SEEN_SEQ, 0L)
+        val hasUnseen = (_enabled.value && _attempts.value.any { it.notifiable && it.seq > seen }) ||
+            ProtectionGaps.gaps.value.any { it.seq > seen }
+        if (!hasUnseen) return
         p.edit { putLong(KEY_PRESENT_SEQ, p.getLong(KEY_SEQ, 0L)).putBoolean(KEY_REPOST, true) }
         scheduleNotification(context.applicationContext, 0L)
     }
@@ -416,6 +420,8 @@ object UnlockAttempts {
     /** The owner opened Review in BioKey: everything up to now has been seen. */
     fun markSeen(context: Context, upTo: Long = Long.MAX_VALUE) {
         val p = load(context) ?: return
+        // Load ProtectionGaps BEFORE acquiring [lock] so lock order is always ProtectionGaps -> UnlockAttempts.
+        ProtectionGaps.load(context)
         synchronized(lock) {
             // Up to the newest record actually there (and shown), not a number handed out a moment
             // ago to one another thread hasn't stored yet.
@@ -617,13 +623,16 @@ object UnlockAttempts {
         val attempts = notifiable.filter { !(it.seq > notified && retrying(it)) && it.seq <= presentSeq }
         val gaps = ProtectionGaps.gaps.value.filter { it.seq > seen && it.seq <= presentSeq }
         val fresh = attempts.any { it.seq > notified } || gaps.any { it.seq > notified }
-        val manager = NotificationManagerCompat.from(app)
-        val showing = runCatching { app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == NOTIFICATION_ID } }
-            .getOrDefault(false)
         if (repost) p.edit { putBoolean(KEY_REPOST, false) }
-        // Something new; or, at an unlock, the unreviewed one again if it was swiped away.
-        if (!fresh && !(repost && !showing && (attempts.isNotEmpty() || gaps.isNotEmpty()))) return
         if (attempts.isEmpty() && gaps.isEmpty()) return
+        // Only query NotificationManager.activeNotifications when reposting an already-notified alert.
+        if (!fresh) {
+            if (!repost) return
+            val showing = runCatching { app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == NOTIFICATION_ID } }
+                .getOrDefault(false)
+            if (showing) return
+        }
+        val manager = NotificationManagerCompat.from(app)
         if (!manager.areNotificationsEnabled() || ownChannelMuted(app)) return
         ensureChannel(app)
         val res = app.resources

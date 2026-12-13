@@ -6,8 +6,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.security.BiometricEnrollment
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.OwnerPassphrase
@@ -16,7 +17,6 @@ import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.core.security.UnlockAttempts
 import com.android.BioKey.ui.format.attemptTime
 import com.android.BioKey.ui.theme.BioKeyMessages
-import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -42,7 +42,7 @@ internal fun confirmOwner(
     if (silencesRecords) {
         val until = UnlockAttempts.heldUntil(activity)
         if (until != null) {
-            BioKeyMessages.show(heldRefused(activity, until), Icons.Default.ErrorOutline)
+            BioKeyMessages.show(heldRefused(activity, until), Icons.Rounded.ErrorOutline)
             return
         }
     }
@@ -57,11 +57,11 @@ internal fun confirmOwner(
                 if (silencesRecords) UnlockAttempts.heldUntil(app) else null
             }
             when {
-                until != null -> BioKeyMessages.show(heldRefused(app, until), Icons.Default.ErrorOutline)
+                until != null -> BioKeyMessages.show(heldRefused(app, until), Icons.Rounded.ErrorOutline)
                 activity.isFinishing || activity.isDestroyed ||
                     LockStateTracker.lockGeneration() != generation ||
                     !LockStateTracker.isOwnAppUnlocked() ->
-                    BioKeyMessages.show(app.getString(R.string.confirm_try_again), Icons.Default.ErrorOutline)
+                    BioKeyMessages.show(app.getString(R.string.confirm_try_again), Icons.Rounded.ErrorOutline)
                 else -> action()
             }
         }
@@ -77,7 +77,7 @@ internal fun confirmOwner(
         activity,
         title,
         screenLockIfSensorUnusable = screenLockIfSensorUnusable,
-        onRefused = { reason -> BioKeyMessages.show(reason, Icons.Default.ErrorOutline) },
+        onRefused = { reason -> BioKeyMessages.show(reason, Icons.Rounded.ErrorOutline) },
         // A match that couldn't be proved confirms nothing: the passphrase is asked for instead.
         onUnproven = { if (!activity.isFinishing && !activity.isDestroyed) PassphraseConfirm.ask(activity, title, whenConfirmed) },
         onConfirmed = whenConfirmed
@@ -102,7 +102,7 @@ internal object PassphraseConfirm {
 
     private var asked: Asked? = null
     private val main = Handler(Looper.getMainLooper())
-    private val checks = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-confirm-passphrase").apply { isDaemon = true } }
+    private val checks = BioKeyExecutors.passphrase
 
     fun ask(context: Context, title: String, whenConfirmed: () -> Unit) {
         asked = Asked(whenConfirmed)
@@ -167,7 +167,7 @@ internal object PassphraseConfirm {
                     // Removed meanwhile: nothing to ask for any more; the change is asked for again.
                     OwnerPassphrase.Outcome.NotSet -> {
                         dismiss()
-                        BioKeyMessages.show(app.getString(R.string.confirm_try_again), Icons.Default.ErrorOutline)
+                        BioKeyMessages.show(app.getString(R.string.confirm_try_again), Icons.Rounded.ErrorOutline)
                     }
                 }
             }

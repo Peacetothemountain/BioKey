@@ -22,6 +22,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.diagnostics.EngineTrace
@@ -32,8 +33,8 @@ import com.android.BioKey.core.security.ScreenLockWatch
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.core.security.UnlockAttempts
 import com.android.BioKey.ui.security.WindowProtection
+import com.android.BioKey.ui.theme.Haptics
 import java.lang.ref.WeakReference
-import java.util.concurrent.Executors
 import kotlinx.coroutines.launch
 
 /**
@@ -51,7 +52,7 @@ class LockScreenActivity : ComponentActivity() {
 
     companion object {
         /** Passphrase checks: slow on purpose, so never on the main thread, and one at a time. */
-        private val passphraseChecks = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-passphrase").apply { isDaemon = true } }
+        private val passphraseChecks = BioKeyExecutors.passphrase
 
         private const val TAG = "LockScreenActivity"
         const val EXTRA_LOCKED_PACKAGE = "extra_locked_package"
@@ -315,14 +316,21 @@ class LockScreenActivity : ComponentActivity() {
         } else {
             val pkg = lockedPackage
             val cached = AppInfoCache.get(pkg)
-            // The icon's colour comes worked out with it: nothing is computed here on the way to the prompt.
-            val label = AppInfoCache.cachedLabel(pkg)
+            val meta = if (cached == null) AppInfoCache.cachedMeta(pkg) else null
+            // The icon's colour and launch scheme stay hot in meta even if bitmaps were trimmed.
+            val label = cached?.label ?: meta?.label ?: AppInfoCache.cachedLabel(pkg)
+            val initialAccent = cached?.accent ?: meta?.accent
+            val initialDark = cached?.dark ?: meta?.dark
             // Light or dark as the app's own launch screen is, when known already (never looked up here).
-            cover.bind(label.orEmpty(), cached?.icon, isBioKey = false, accent = cached?.accent, dark = cached?.dark)
-            // Never load on the way to the prompt: the name and icon follow as soon as they're ready.
+            cover.bind(label.orEmpty(), cached?.icon, isBioKey = false, accent = initialAccent, dark = initialDark)
+            // Never load on the way to the prompt: the name, icon and scheme follow as soon as they're ready.
             if (cached == null) AppInfoCache.load(this, pkg) { info ->
                 if (!isFinishing && lockedPackage == pkg) {
                     if (label == null) cover.setLabel(info.label)
+                    if (info.dark != initialDark) {
+                        cover.setScheme(info.dark)
+                        if (window != null) applyBarAppearance()
+                    }
                     cover.setIcon(info.icon, info.accent)
                 }
             }
@@ -817,11 +825,13 @@ class LockScreenActivity : ComponentActivity() {
                 cover.setPassphraseBusy(false)
                 when (outcome) {
                     OwnerPassphrase.Outcome.Match -> {
+                        Haptics.unlock(cover)
                         LockStateTracker.noteUnlockingWith("the passphrase")
                         closePassphraseEntry()
                         onAuthenticated(pkg, entry.selfProtection, entry.generation, entry.others)
                     }
                     is OwnerPassphrase.Outcome.Mismatch -> {
+                        Haptics.reject(cover)
                         cover.setPassphraseError(getString(R.string.lock_passphrase_wrong))
                         if (outcome.waitMs > 0L) cover.setPassphraseWait(SystemClock.elapsedRealtime() + outcome.waitMs)
                     }

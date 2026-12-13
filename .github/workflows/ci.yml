@@ -7,9 +7,9 @@
 #
 # A push to any other branch is tested through its pull request: running on the push as well ran
 # everything twice. To test a branch without one, run this by hand (Actions, Run workflow). A push
-# to main that changes the documents alone (README.md, PRIVACY.md, LICENSE) builds nothing, so it
-# runs nothing; a pull request always runs, documents or not, because main requires this
-# workflow's "build" check, and a check that never reports would hold the pull request for good.
+# to main that changes documentation, the GitHub Pages site, or issue/PR templates alone builds
+# nothing, so it runs nothing; a pull request always runs, documents or not, because main requires
+# this workflow's "build" check, and a check that never reports would hold the pull request for good.
 #
 # Actions are pinned to full commit SHAs (Dependabot keeps them current), so a moved tag can't
 # change what runs.
@@ -18,7 +18,15 @@ name: Build and test
 on:
   push:
     branches: [main]
-    paths-ignore: ['README.md', 'PRIVACY.md', 'LICENSE']
+    paths-ignore:
+      - 'README.md'
+      - 'PRIVACY.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
   pull_request:
   workflow_dispatch:
 
@@ -40,7 +48,7 @@ jobs:
           # the build could read it.
           persist-credentials: false
 
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: |
@@ -50,7 +58,7 @@ jobs:
       # Installs the SDK and accepts its licences, so Gradle can fetch compileSdk 37.2 itself.
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
 
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           # Fails the job if gradle-wrapper.jar isn't a genuine Gradle release.
           validate-wrappers: true
@@ -65,9 +73,9 @@ jobs:
       - name: Robolectric's version, and the Android versions the tests run on
         id: robolectric
         run: |
-          version=$(sed -n 's/^robolectric = "\([0-9A-Za-z._-]*\)"/\1/p' gradle/libs.versions.toml | head -n 1)
+          version=$(tr -d '\r' < gradle/libs.versions.toml | sed -n 's/^[[:space:]]*robolectric[[:space:]]*=[[:space:]]*"\([0-9A-Za-z._-]*\)".*/\1/p' | head -n 1)
           test -n "$version"
-          sdks=$(grep -rhoE 'sdk = \[[^]]*\]' app/src/test | grep -oE '[0-9]+' | sort -un | tr '\n' '.')
+          sdks=$(grep -rhoE 'sdk[[:space:]]*=[[:space:]]*\[[^]]*\]' app/src/test | grep -oE '[0-9]+' | sort -un | paste -sd.)
           test -n "$sdks"
           printf 'key=%s-sdk.%s\n' "$version" "$sdks" >> "$GITHUB_OUTPUT"
 
@@ -101,7 +109,8 @@ jobs:
       # anywhere else still runs it.
       - name: Test, lint and build
         run: >-
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :baselineprofile:compileNonMinifiedReleaseKotlin
+          :app:assembleDebug :app:assembleRelease
           -Pbiokey.tests=others -Pbiokey.screenshots=true -Pbiokey.allowDebugSignedRelease=true
           -x lintVitalRelease --stacktrace
 

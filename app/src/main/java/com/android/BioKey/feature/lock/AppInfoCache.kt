@@ -8,6 +8,7 @@ import android.content.res.Resources
 import android.content.res.TypedArray
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
@@ -16,15 +17,17 @@ import android.os.Looper
 import android.os.UserHandle
 import android.os.UserManager
 import android.util.Log
+import android.util.LruCache
 import android.util.TypedValue
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.toDrawable
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.ui.AppIcons
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +48,12 @@ data class CachedAppInfo(
     val dark: Boolean? = null
 )
 
+data class CachedAppMeta(
+    val label: String,
+    val accent: Int?,
+    val dark: Boolean?
+)
+
 /**
  * Labels and icons of locked apps, loaded ahead of time off the main thread so the lock cover
  * can draw an app's identity in its very first frame.
@@ -56,23 +65,62 @@ object AppInfoCache {
     const val ICON_DP = 96
 
     private const val HUE_BUCKETS = 18
+    /** Bounded cover-icon bitmap cache (12 MB) so locking 100+ apps never pins unbounded RAM in the background. */
+    private const val MAX_ICON_BYTES = 12 * 1024 * 1024
+    private const val FALLBACK_ICON_BYTES = 128 * 1024
 
-    private val cache = ConcurrentHashMap<String, CachedAppInfo>()
+    enum class ConfigChange { NONE, THEME_ONLY, FULL }
+
+    private class AppMeta(val label: String, val accent: Int?, val dark: Boolean?)
+
+    /** Tiny per-app metadata (label, accent, dark flag); stays hot even when cover bitmaps are trimmed. */
+    private val meta = ConcurrentHashMap<String, AppMeta>()
+    /** Bounded cover icon drawables keyed by canonical package name. */
+    private val icons = object : LruCache<String, Drawable>(MAX_ICON_BYTES) {
+        override fun sizeOf(key: String, value: Drawable): Int = when (value) {
+            is BitmapDrawable -> value.bitmap?.allocationByteCount ?: FALLBACK_ICON_BYTES
+            else -> (value.intrinsicWidth.coerceAtLeast(1) * value.intrinsicHeight.coerceAtLeast(1) * 4)
+                .coerceAtLeast(FALLBACK_ICON_BYTES)
+        }
+    }
     /** Names looked up by [quickLabel], which has no icon to cache them with. */
     private val labels = ConcurrentHashMap<String, String>()
-    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-app-info").apply { isDaemon = true } }
+    private val loader = BioKeyExecutors.singleLane("biokey-app-info")
     private val mainHandler = Handler(Looper.getMainLooper())
     private val following = AtomicBoolean(false)
 
-    fun get(packageName: String): CachedAppInfo? = cache[packageName]
+    private fun cacheKey(packageName: String): String =
+        if (packageName in PasswordManager.ALIASES) PasswordManager.VIRTUAL_PACKAGE else packageName
+
+    fun get(packageName: String): CachedAppInfo? {
+        val key = cacheKey(packageName)
+        val m = meta[key] ?: return null
+        val icon = icons.get(key) ?: return null
+        return CachedAppInfo(packageName, m.label, icon, m.accent, m.dark)
+    }
+
+    /** Lightweight cached metadata (label, accent, dark scheme) that survives [trimBitmaps]. */
+    fun cachedMeta(packageName: String): CachedAppMeta? {
+        val m = meta[cacheKey(packageName)] ?: return null
+        return CachedAppMeta(m.label, m.accent, m.dark)
+    }
 
     /** [packageName]'s name if it is known already, without asking the package manager. */
-    fun cachedLabel(packageName: String): String? =
-        cache[packageName]?.label ?: labels[packageName] ?: PasswordManager.LABEL.takeIf { packageName in PasswordManager.ALIASES }
+    fun cachedLabel(packageName: String): String? {
+        val key = cacheKey(packageName)
+        return meta[key]?.label ?: labels[key] ?: PasswordManager.LABEL.takeIf { packageName in PasswordManager.ALIASES }
+    }
 
     fun invalidate(packageName: String) {
-        cache.remove(packageName)
-        labels.remove(packageName)
+        val key = cacheKey(packageName)
+        meta.remove(key)
+        icons.remove(key)
+        labels.remove(key)
+    }
+
+    /** Evicts cached cover bitmaps under severe memory pressure while keeping labels, accents, and themes hot. */
+    fun trimBitmaps() {
+        icons.evictAll()
     }
 
     /**
@@ -80,25 +128,50 @@ object AppInfoCache {
      * language change, and icons at the old size after a display-size change.
      */
     fun reload(context: Context, packages: Collection<String>) {
-        cache.clear()
+        meta.clear()
+        icons.evictAll()
         labels.clear()
         preWarm(context, packages)
+    }
+
+    /** Refreshes only each locked app's light/dark launch scheme after a uiMode toggle, keeping bitmaps and labels intact. */
+    fun refreshSchemes(context: Context, packages: Collection<String>) {
+        val appContext = context.applicationContext
+        val targets = packages.mapTo(HashSet(), ::cacheKey)
+        if (targets.isEmpty()) return
+        loader.execute {
+            val pm = appContext.packageManager
+            for (key in targets) {
+                val existing = meta[key] ?: continue
+                val dark = launchBackgroundIsDark(pm, PasswordManager.launchPackage(key))
+                if (dark != existing.dark) {
+                    meta[key] = AppMeta(existing.label, existing.accent, dark)
+                }
+            }
+        }
     }
 
     /** The language, display density and light or dark mode names, icons and schemes were last loaded for ([onConfiguration]). */
     @Volatile private var loadedFor: Triple<LocaleList, Int, Int>? = null
 
     /**
+     * Classifies [config] relative to the last seen configuration: [ConfigChange.FULL] on locale or
+     * density changes, [ConfigChange.THEME_ONLY] on night-mode-only toggles, or [ConfigChange.NONE].
+     */
+    fun onConfigurationChange(config: Configuration): ConfigChange {
+        val now = Triple(config.locales, config.densityDpi, config.uiMode and Configuration.UI_MODE_NIGHT_MASK)
+        val before = loadedFor
+        loadedFor = now
+        if (before == null || before == now) return ConfigChange.NONE
+        return if (before.first != now.first || before.second != now.second) ConfigChange.FULL else ConfigChange.THEME_ONLY
+    }
+
+    /**
      * The engine's configuration is now [config]. True if its language, display density or light
      * or dark mode changed since the last one seen (an app's launch screen can follow the mode), so
      * what is cached is out of date ([reload]); false the first time.
      */
-    fun onConfiguration(config: Configuration): Boolean {
-        val now = Triple(config.locales, config.densityDpi, config.uiMode and Configuration.UI_MODE_NIGHT_MASK)
-        val before = loadedFor
-        loadedFor = now
-        return before != null && before != now
-    }
+    fun onConfiguration(config: Configuration): Boolean = onConfigurationChange(config) != ConfigChange.NONE
 
     /**
      * From now on keeps only [vault]'s locked apps: an app that stops being locked lets its icon go.
@@ -108,8 +181,12 @@ object AppInfoCache {
         if (!following.compareAndSet(false, true)) return
         CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
             vault.lockedAppsFlow.collect { locked ->
-                cache.keys.retainAll(locked)
-                labels.keys.retainAll(locked)
+                val keys = locked.mapTo(HashSet(), ::cacheKey)
+                meta.keys.retainAll(keys)
+                labels.keys.retainAll(keys)
+                for (k in icons.snapshot().keys) {
+                    if (k !in keys) icons.remove(k)
+                }
             }
         }
     }
@@ -117,10 +194,12 @@ object AppInfoCache {
     /** Loads any of [packages] not yet cached, in the background. */
     fun preWarm(context: Context, packages: Collection<String>) {
         val appContext = context.applicationContext
-        val missing = packages.filterNot(cache::containsKey)
+        val missing = packages.mapTo(LinkedHashSet(), ::cacheKey).filterNot { meta.containsKey(it) && icons.get(it) != null }
         if (missing.isEmpty()) return
         loader.execute {
-            for (pkg in missing) if (!cache.containsKey(pkg)) loadAndCache(appContext, appContext.packageManager, pkg)
+            for (key in missing) {
+                if (!meta.containsKey(key) || icons.get(key) == null) loadAndCache(appContext, appContext.packageManager, key)
+            }
         }
     }
 
@@ -128,7 +207,7 @@ object AppInfoCache {
     fun load(context: Context, pkg: String, onLoaded: (CachedAppInfo) -> Unit) {
         val appContext = context.applicationContext
         loader.execute {
-            val info = cache[pkg] ?: loadAndCache(appContext, appContext.packageManager, pkg) ?: return@execute
+            val info = get(pkg) ?: loadAndCache(appContext, appContext.packageManager, pkg) ?: return@execute
             mainHandler.post { onLoaded(info) }
         }
     }
@@ -140,15 +219,19 @@ object AppInfoCache {
      */
     fun quickLabel(context: Context, pkg: String): String {
         cachedLabel(pkg)?.let { return it }
+        val key = cacheKey(pkg)
         return runCatching {
             val pm = context.packageManager
             com.android.BioKey.core.data.AppText.cleanLabel(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString())
                 .takeIf { it.isNotEmpty() }
-        }.getOrNull()?.also { labels[pkg] = it } ?: context.getString(R.string.app_label_unknown)
+        }.getOrNull()?.also { labels[key] = it } ?: fromOtherProfiles(context, pkg)?.first?.let { raw ->
+            com.android.BioKey.core.data.AppText.cleanLabel(raw).takeIf { it.isNotEmpty() }
+        }?.also { labels[key] = it } ?: context.getString(R.string.app_label_unknown)
     }
 
     /** Blocking: loads and caches [pkg]'s label and icon. */
     private fun loadAndCache(context: Context, pm: PackageManager, pkg: String): CachedAppInfo? = try {
+        val key = cacheKey(pkg)
         val passwordManager = pkg in PasswordManager.ALIASES
         // Google Password Manager is a virtual app: show Credential Manager's (or Play services') icon.
         val realPkg = if (passwordManager) PasswordManager.iconSource(pm) else pkg
@@ -160,14 +243,18 @@ object AppInfoCache {
         val px = (ICON_DP * context.resources.displayMetrics.density).roundToInt()
         val rendered: Drawable = AppIcons.render(raw, px).toDrawable(context.resources)
         val icon = if (user != null) pm.getUserBadgedIcon(rendered, user) else rendered
-        val name = if (passwordManager) {
+        val existingMeta = meta[key]
+        val name = existingMeta?.label ?: if (passwordManager) {
             PasswordManager.LABEL
         } else {
             com.android.BioKey.core.data.AppText.cleanLabel(label).ifEmpty { context.getString(R.string.app_label_unknown) }
         }
-        // Not for an app in another profile only, whose resources this user can't open.
-        val dark = if (user == null) launchBackgroundIsDark(pm, PasswordManager.launchPackage(pkg)) else null
-        CachedAppInfo(pkg, name, icon, accentOf(icon, context.resources), dark).also { cache[pkg] = it }
+        // Reuse cached accent/dark metadata when only the bitmap was evicted by memory trimming.
+        val accent = if (existingMeta != null) existingMeta.accent else accentOf(icon, context.resources)
+        val dark = if (existingMeta != null) existingMeta.dark else if (user == null) launchBackgroundIsDark(pm, PasswordManager.launchPackage(key)) else null
+        if (existingMeta == null) meta[key] = AppMeta(name, accent, dark)
+        icons.put(key, icon)
+        CachedAppInfo(pkg, name, icon, accent, dark)
     } catch (e: Exception) {
         Log.w(TAG, "Couldn't load app info: ${e.message}")
         null
@@ -202,6 +289,14 @@ object AppInfoCache {
         val value = styled.peekValue(index) ?: return null
         if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT && value.type <= TypedValue.TYPE_LAST_COLOR_INT) return value.data
         if (index == 1) return runCatching { styled.getColor(index, 0) }.getOrNull()
+        if (value.resourceId != 0) {
+            val typeName = runCatching { res.getResourceTypeName(value.resourceId) }.getOrNull()
+            if (typeName == "color") return runCatching { styled.getColor(index, 0) }.getOrNull()
+            val asset = value.string?.toString()?.lowercase(Locale.ROOT)
+            if (asset != null && (asset.endsWith(".png") || asset.endsWith(".webp") || asset.endsWith(".jpg") || asset.endsWith(".jpeg"))) {
+                return null
+            }
+        }
         val drawable = runCatching { styled.getDrawable(index) }.getOrNull() ?: return null
         return (drawable as? ColorDrawable)?.color
     }
@@ -228,12 +323,14 @@ object AppInfoCache {
         val bmp = createBitmap(n, n)
         sample.setBounds(0, 0, n, n)
         sample.draw(Canvas(bmp))
+        val pixels = IntArray(n * n)
+        bmp.getPixels(pixels, 0, n, 0, 0, n, n)
+        bmp.recycle()
         // Hue buckets weighted by how vivid each pixel is; then the average colour of the winner.
         val weight = FloatArray(HUE_BUCKETS)
         val sums = Array(HUE_BUCKETS) { FloatArray(3) }
         val hsv = FloatArray(3)
-        for (x in 0 until n) for (y in 0 until n) {
-            val c = bmp.getPixel(x, y)
+        for (c in pixels) {
             if (Color.alpha(c) < 160) continue
             Color.colorToHSV(c, hsv)
             if (hsv[1] < 0.25f || hsv[2] < 0.25f) continue
@@ -244,7 +341,6 @@ object AppInfoCache {
             sums[bucket][1] += Color.green(c) * w
             sums[bucket][2] += Color.blue(c) * w
         }
-        bmp.recycle()
         val best = weight.indices.maxBy { weight[it] }
         if (weight[best] < n * n * 0.03f) return null
         val s = sums[best]

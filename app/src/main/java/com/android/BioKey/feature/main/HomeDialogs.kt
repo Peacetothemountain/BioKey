@@ -20,23 +20,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.PauseCircle
-import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.ripple
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -66,11 +64,13 @@ import com.android.BioKey.core.data.openFor
 import com.android.BioKey.core.security.ProtectionGaps
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.core.security.UnlockAttempts
+import com.android.BioKey.ui.navigation.IntentNavigationHelper
 import com.android.BioKey.ui.security.ProtectDialogWindow
 import com.android.BioKey.ui.security.rejectObscuredTouches
 import com.android.BioKey.ui.theme.BioKeyMessages
 import com.android.BioKey.ui.theme.scaledWithText
 import com.android.BioKey.ui.theme.BioKeySheet
+import com.android.BioKey.ui.theme.rememberExpandedSheetState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -164,7 +164,8 @@ internal fun HomeDialogs(
     onPauseRequested: () -> Unit,
     onFilterChange: (String) -> Unit,
     /** An app's lock just switched on by the owner, other than by its switch: what locking does may be explained. */
-    onLockedByHand: (String) -> Unit = {}
+    onLockedByHand: (String) -> Unit = {},
+    lockedByAndroid: Set<String> = emptySet()
 ) {
     val context = LocalContext.current
     val res = LocalResources.current
@@ -193,6 +194,13 @@ internal fun HomeDialogs(
     overlays.optionsForPackage?.let { pkg ->
         val app = installedApps.firstOrNull { it.packageName == pkg }
         if (app != null) {
+            val alsoLockedByAndroid = pkg in lockedByAndroid
+            var hasAndroidAppLockSettings by remember(pkg, alsoLockedByAndroid) { mutableStateOf(false) }
+            LaunchedEffect(pkg, alsoLockedByAndroid) {
+                hasAndroidAppLockSettings = alsoLockedByAndroid && withContext(Dispatchers.IO) {
+                    IntentNavigationHelper.hasAppLockSettingsPage(context)
+                }
+            }
             // "Remove from …", or "No profile" among the choices: the same change, recorded and undone alike.
             fun removeFromProfile() {
                 val former = profileOf(pkg)
@@ -207,7 +215,7 @@ internal fun HomeDialogs(
                 if (former != null) {
                     BioKeyMessages.show(
                         res.getString(R.string.home_removed_from_profile, app.label, former.name),
-                        Icons.Default.RemoveCircleOutline,
+                        Icons.Rounded.RemoveCircleOutline,
                         actionLabel = res.getString(R.string.common_undo)
                     ) {
                         vault.moveAppToProfile(pkg, former.id, switchOn = false)
@@ -249,6 +257,10 @@ internal fun HomeDialogs(
                     overlays.explainJustLocked = false
                     overlays.explainPackage = pkg
                 },
+                alsoLockedByAndroid = alsoLockedByAndroid,
+                onOpenAndroidAppLock = if (hasAndroidAppLockSettings) {
+                    { IntentNavigationHelper.openAppLockSettings(context) }
+                } else null,
                 onDismiss = { overlays.optionsForPackage = null }
             )
         }
@@ -366,7 +378,7 @@ internal fun HomeDialogs(
                 overlays.showEditProfile = false
                 onFilterChange(FILTER_ALL)
                 if (deleted != null) {
-                    BioKeyMessages.show(res.getString(said, name), Icons.Default.Delete, actionLabel = res.getString(R.string.common_undo)) {
+                    BioKeyMessages.show(res.getString(said, name), Icons.Rounded.Delete, actionLabel = res.getString(R.string.common_undo)) {
                         vault.restoreDeletedProfile(deleted)
                     }
                 }
@@ -471,7 +483,7 @@ private fun ProtectionSheet(
     onDismiss: () -> Unit
 ) {
     // Open in full: it's short, and in a short window (landscape) half-open would hide its action.
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberExpandedSheetState()
     BioKeySheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         ProtectDialogWindow()
         ProtectionSheetContent(look, onAction, onPause, onLockAll, Modifier.verticalScroll(rememberScrollState()))
@@ -479,6 +491,7 @@ private fun ProtectionSheet(
 }
 
 /** The status sheet's contents: what protection is doing, and its actions. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ProtectionSheetContent(
     look: ProtectionLook,
@@ -487,6 +500,7 @@ internal fun ProtectionSheetContent(
     onLockAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val badgeShape = if (look.action == null) MaterialShapes.Cookie9Sided.toShape() else RoundedCornerShape(22.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -497,16 +511,16 @@ internal fun ProtectionSheetContent(
         Box(
             modifier = Modifier
                 .size(72.dp)
-                .background(look.container, CircleShape),
+                .background(look.container, badgeShape),
             contentAlignment = Alignment.Center
         ) {
-            Icon(look.icon, contentDescription = null, tint = look.content, modifier = Modifier.size(36.dp))
+            Icon(look.icon, contentDescription = null, tint = look.content, modifier = Modifier.size(34.dp))
         }
         Spacer(Modifier.height(16.dp))
         // At the start, as every sheet's title is.
         Text(
             look.title,
-            style = MaterialTheme.typography.headlineSmall,
+            style = MaterialTheme.typography.headlineSmallEmphasized,
             modifier = Modifier.semantics { heading() }
         )
         Spacer(Modifier.height(8.dp))
@@ -534,18 +548,18 @@ internal fun ProtectionSheetContent(
         }
         Spacer(Modifier.height(24.dp))
         if (look.action != null) {
-            Button(onClick = onAction, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(look.action) }
+            Button(onClick = onAction, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(look.action) }
         } else {
             // Before handing the phone over, say: every locked app asks again, without waiting
             // for the phone to lock.
-            Button(onClick = onLockAll, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+            Button(onClick = onLockAll, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.shortcut_lock_all_long))
             }
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = onPause, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                Icon(Icons.Default.PauseCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+            OutlinedButton(onClick = onPause, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                Icon(Icons.Rounded.PauseCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.home_pause_protection))
             }

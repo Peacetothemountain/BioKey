@@ -81,7 +81,7 @@ description: An app lock for Android. The apps you choose open only after your f
       <h2 id="shots-title">A look inside</h2>
       <p>Light or dark, in your wallpaper’s colours</p>
     </div>
-    <ul class="shots">
+    <ul class="shots" tabindex="0" aria-label="BioKey screenshots">
       <li><img src="{{ '/assets/screen-home.png' | relative_url }}" width="540" height="960" alt="BioKey’s main page: a list of apps, the locked ones first, each with its own lock switch" loading="lazy"></li>
       <li><img src="{{ '/assets/screen-cover.png' | relative_url }}" width="540" height="960" alt="A locked app, Chrome, covered the moment it opens: only its icon and name show until you unlock" loading="lazy"></li>
       <li><img src="{{ '/assets/screen-profile.png' | relative_url }}" width="540" height="960" alt="A Personal profile with three apps, its own re-lock delay and its own switch" loading="lazy"></li>

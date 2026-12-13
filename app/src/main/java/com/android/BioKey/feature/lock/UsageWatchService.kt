@@ -48,9 +48,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import com.android.BioKey.core.bestEffort
 
 /**
  * Compatibility-mode engine: covers locked apps without the accessibility API.
@@ -83,6 +87,8 @@ class UsageWatchService : Service() {
         private const val NOTIFICATION_ID = 2001
         /** How often the foreground app is checked while the screen is on. */
         private const val POLL_MS = 150L
+        /** Slower cadence when nothing can be locked (paused, or 0 locked apps); vault changes wake immediately. */
+        private const val IDLE_POLL_MS = 1_000L
         /**
          * A poll that found nothing, while nothing waits on the clock ([isQuiet]), isn't handed to
          * the main thread, except every this many (about 0.6 s): those keep the checks that only
@@ -114,11 +120,20 @@ class UsageWatchService : Service() {
         private const val LOCK_SCREEN_CHECK_MS = 1_000L
         /** With sessions kept through a screen-off, how often the phone is asked whether it has locked ([checkPhoneLockInTheDark]). */
         private const val PHONE_LOCK_CHECK_MS = 2_000L
+        /** Upper bound for [checkPhoneLockInTheDark] once Smart Lock is confirmed holding the phone unlocked. */
+        private const val PHONE_LOCK_CHECK_MAX_MS = 15_000L
         private val LOCK_SCREEN_CLASS = LockScreenActivity::class.java.name
+
+        private val _running = MutableStateFlow(false)
+        /** Live compatibility-engine running state for Quick Settings tiles and UI observers. */
+        val running: StateFlow<Boolean> = _running.asStateFlow()
 
         @Volatile
         var isRunning: Boolean = false
-            private set
+            private set(value) {
+                field = value
+                _running.value = value
+            }
 
         /** A start was asked for and the service hasn't been created yet. */
         @Volatile
@@ -167,7 +182,7 @@ class UsageWatchService : Service() {
                 // Refused in the background (the accessibility engine handing over as it stops,
                 // say): Android 15 and later let an app holding "display over other apps" start
                 // one only while an overlay of its own shows. Once more, with one up.
-                if (Build.VERSION.SDK_INT >= 35 && Settings.canDrawOverlays(context)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && Settings.canDrawOverlays(context)) {
                     startUnderOverlay(context.applicationContext)
                     return
                 }
@@ -206,13 +221,13 @@ class UsageWatchService : Service() {
                     try {
                         ContextCompat.startForegroundService(app, Intent(app, UsageWatchService::class.java))
                         DiagnosticLog.log("Compatibility mode started under an overlay")
-                        main.postDelayed({ runCatching { windows?.removeViewImmediate(view) } }, OVERLAY_START_HOLD_MS)
+                        main.postDelayed({ bestEffort { windows.removeViewImmediate(view) } }, OVERLAY_START_HOLD_MS)
                     } catch (e: Exception) {
                         if (left > 0) {
                             main.postDelayed({ attempt(left - 1) }, OVERLAY_RETRY_MS)
                         } else {
                             failed(e.javaClass.simpleName)
-                            runCatching { windows?.removeViewImmediate(view) }
+                            bestEffort { windows.removeViewImmediate(view) }
                         }
                     }
                 }
@@ -313,7 +328,13 @@ class UsageWatchService : Service() {
             val batch = reader.read()
             if (EngineTrace.enabled) traceBatch(batch)
             if (shouldHandOver(batch)) handler.post { onBatch(batch) }
-            workerHandler.postDelayed(this, POLL_MS)
+            val nextDelay = if (batch.idle) {
+                val until = vault.pausedUntilFlow.value
+                if (until > 0L) (until - System.currentTimeMillis()).coerceIn(POLL_MS, IDLE_POLL_MS) else IDLE_POLL_MS
+            } else {
+                POLL_MS
+            }
+            workerHandler.postDelayed(this, nextDelay)
         }
     }
 
@@ -573,6 +594,7 @@ class UsageWatchService : Service() {
         // A service started this way must be in the foreground within seconds, even one about to
         // stop again, or Android ends BioKey: this comes first.
         try {
+            ensureNotificationChannel()
             // "Special use" is a type from Android 14 on; before that the manifest's own type is
             // asked for, which is the same one.
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -588,7 +610,7 @@ class UsageWatchService : Service() {
             // Android 15 and later allow an app holding "display over other apps" only while an
             // overlay of its own shows. Once more, under one, as a start from the background is
             // ([start]). Refused again, nothing can cover apps.
-            val again = Build.VERSION.SDK_INT >= 35 && !refusedOnce && Settings.canDrawOverlays(this)
+            val again = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !refusedOnce && Settings.canDrawOverlays(this)
             refusedOnce = true
             if (again && runCatching { start(applicationContext) }.isSuccess) {
                 // This one's end mustn't take back the start now on its way ([onDestroy]).
@@ -645,17 +667,27 @@ class UsageWatchService : Service() {
         registerForUnlocks(screenReceiver)
         LockStateTracker.addLockAllListener(onLockAll)
         LockStateTracker.addLockAbandonedListener(onLockAbandoned)
-        runCatching {
+        bestEffort {
             appOps.startWatchingMode(AppOpsManager.OPSTR_GET_USAGE_STATS, packageName, opListener)
             appOps.startWatchingMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, packageName, opListener)
         }
         isRunning = true
         instance = this
         pauseWatch.launch {
-            // Paused, resumed, or the pause's end set (just after protection goes off).
+            // Paused, resumed, or the pause's end set: update notification and wake idle poller.
             val vault = SecurityVault.getInstance(this@UsageWatchService)
             merge(vault.globalLockEnabledFlow.drop(1), vault.pausedUntilFlow.drop(1)).collect {
-                if (isRunning) runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification()) }
+                if (isRunning) {
+                    bestEffort { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification()) }
+                    wakeIdlePoller()
+                }
+            }
+        }
+        pauseWatch.launch {
+            // Locked set changed: only wake idle poller (notification text doesn't list locked apps).
+            val vault = SecurityVault.getInstance(this@UsageWatchService)
+            vault.lockedAppsFlow.drop(1).collect {
+                if (isRunning) wakeIdlePoller()
             }
         }
         ProtectionAlerts.serviceRestored(this)
@@ -675,7 +707,13 @@ class UsageWatchService : Service() {
         super.onConfigurationChanged(newConfig)
         // Dark theme, wallpaper colours or rotation: the cover must keep matching the lock screen's.
         if (::shield.isInitialized) shield.onConfigurationChanged()
-        if (::vault.isInitialized && AppInfoCache.onConfiguration(newConfig)) AppInfoCache.reload(this, vault.getLockedPackages())
+        if (::vault.isInitialized) {
+            when (AppInfoCache.onConfigurationChange(newConfig)) {
+                AppInfoCache.ConfigChange.FULL -> AppInfoCache.reload(this, vault.getLockedPackages())
+                AppInfoCache.ConfigChange.THEME_ONLY -> AppInfoCache.refreshSchemes(this, vault.getLockedPackages())
+                AppInfoCache.ConfigChange.NONE -> Unit
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -688,10 +726,10 @@ class UsageWatchService : Service() {
         if (wasRunning) {
             stopPolling()
             handler.removeCallbacksAndMessages(null)
-            runCatching { appOps.stopWatchingMode(opListener) }
+            bestEffort { appOps.stopWatchingMode(opListener) }
             LockStateTracker.removeLockAllListener(onLockAll)
             LockStateTracker.removeLockAbandonedListener(onLockAbandoned)
-            runCatching { unregisterReceiver(screenReceiver) }
+            bestEffort { unregisterReceiver(screenReceiver) }
             worker.quitSafely()
             shield.destroy()
             if (!permissionLost) {
@@ -739,15 +777,23 @@ class UsageWatchService : Service() {
      * it) whether it has, while the screen stays off (no polls run then): locked, every session
      * ends and the app left in front is covered behind the keyguard ([onLockAll]).
      */
+    private var phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
+
     private fun checkPhoneLockInTheDark() {
+        phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
         handler.removeCallbacks(phoneLockCheck)
-        handler.postDelayed(phoneLockCheck, PHONE_LOCK_CHECK_MS)
+        handler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
     }
 
     private val phoneLockCheck: Runnable = Runnable {
         if (!isRunning || !LockStateTracker.awaitingPhoneLock || isInteractive()) return@Runnable
         LockStateTracker.onDeviceLockState(deviceLockedNow()) { !isInteractive() && keyguardLocked() }
-        if (LockStateTracker.awaitingPhoneLock) handler.postDelayed(phoneLockCheck, PHONE_LOCK_CHECK_MS)
+        if (LockStateTracker.awaitingPhoneLock) {
+            if (LockStateTracker.isTrustedKeyguardSeen) {
+                phoneLockCheckDelay = (phoneLockCheckDelay * 2).coerceAtMost(PHONE_LOCK_CHECK_MAX_MS)
+            }
+            handler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+        }
     }
 
     /** The screen is back (on, unlocked, out of a screensaver): look now, at what happened shortly before too. */
@@ -798,6 +844,9 @@ class UsageWatchService : Service() {
      */
     private var onScreenAtScreenOff: Set<String> = emptySet()
 
+    /** Raw package of the most recent floating system overlay resumed over [foreground]. */
+    private var lastFloatingPkg: String? = null
+
     /** Nothing known about the screen holds any more, except, with [keepFront], which app is in front. */
     private fun forgetScreen(keepFront: Boolean = false) {
         if (!keepFront) {
@@ -805,6 +854,7 @@ class UsageWatchService : Service() {
             foregroundClass = null
             lockScreenTarget = null
         }
+        lastFloatingPkg = null
         activities.clear()
         sideVisible.clear()
         pausedBehind.clear()
@@ -1002,7 +1052,11 @@ class UsageWatchService : Service() {
     private fun isFloating(event: UsageEvent) =
         event.app == null || (event.pkg == PKG_PLAY_STORE && !vault.isAppLocked(PKG_PLAY_STORE))
 
-    private fun handleForeground(event: UsageEvent) = handleForeground(event.app, event.cls, isFloating(event))
+    private fun handleForeground(event: UsageEvent) {
+        val floating = isFloating(event)
+        lastFloatingPkg = if (floating) event.pkg else null
+        handleForeground(event.app, event.cls, floating)
+    }
 
     private fun handleForeground(pkg: String?, activityClass: String?, floating: Boolean = false) {
         if (pkg != null && pkg != packageName) endOwnTrips(pkg)
@@ -1113,7 +1167,7 @@ class UsageWatchService : Service() {
      */
     private fun endOwnTrips(pkg: String) {
         if (LockStateTracker.isOwnPickerActive() && pkg !in ForegroundRules.DOCUMENTS_UI) LockStateTracker.lockOwnApp()
-        if (!SelfProtectionDetector.isHostPackage(pkg) && LockStateTracker.isExternalNavigationActive()) LockStateTracker.lockOwnApp()
+        if (!SelfProtectionDetector.isHostPackage(this, pkg) && LockStateTracker.isExternalNavigationActive()) LockStateTracker.lockOwnApp()
         if (!LockStateTracker.isOwnLockScreenHopFor(pkg) && !isOwnScreenResumed() && LockStateTracker.isOwnLockScreenHopActive()) {
             LockStateTracker.lockOwnApp()
         }
@@ -1157,7 +1211,7 @@ class UsageWatchService : Service() {
                 if (activities.isResumed(pkg)) {
                     sideVisible.putIfAbsent(pkg, false)
                 } else {
-                    pausedBehind.getOrPut(pkg) { SystemClock.elapsedRealtime() }
+                    pausedBehind.putIfAbsent(pkg, SystemClock.elapsedRealtime())
                 }
             }
             return
@@ -1166,7 +1220,7 @@ class UsageWatchService : Service() {
             activities.isResumed(pkg) -> lock(pkg, "on screen beside another app")
             frontSeeThrough -> lock(pkg, "opened under a dialog")
             // Paused behind another app: covered unless it stops, which says the one in front hides it.
-            else -> pausedBehind.getOrPut(pkg) { SystemClock.elapsedRealtime() }
+            else -> pausedBehind.putIfAbsent(pkg, SystemClock.elapsedRealtime())
         }
     }
 
@@ -1177,6 +1231,15 @@ class UsageWatchService : Service() {
      * covered.
      */
     private fun reconcile(screenLocked: Lazy<Boolean>) {
+        // Full-screen floating overlay (e.g. Digital Wellbeing, Permission Controller) replaced the
+        // foreground app: Android emits ACTIVITY_STOPPED for [foreground] while [handleForeground]
+        // ignored the floating resume, so start session aging/hop countdown just like SessionRules.
+        val fg = foreground
+        if (fg != null && fg != packageName && vault.isAppLocked(fg) &&
+            LockStateTracker.isAppUnlocked(fg, vault.getTimeoutMode(fg)) && activities.isGone(fg)
+        ) {
+            LockStateTracker.onAppLeft(fg, vault.getTimeoutMode(fg), hopTo(lastFloatingPkg, null, fg))
+        }
         for ((pkg, mayHop) in sideVisible.toList()) {
             if (pkg == foreground) {
                 sideVisible -= pkg
@@ -1644,7 +1707,16 @@ class UsageWatchService : Service() {
     /** The notification says whether apps are locked or paused: as that changes, it does. */
     private val pauseWatch = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private fun buildNotification(): Notification {
+    private fun wakeIdlePoller() {
+        if (polling) workerHandler.post {
+            if (polling && handedOverIdle) {
+                workerHandler.removeCallbacks(pollTask)
+                workerHandler.postDelayed(pollTask, POLL_MS)
+            }
+        }
+    }
+
+    private fun ensureNotificationChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         // Created, or its name and description updated (Android keeps the owner's importance).
         nm.createNotificationChannel(
@@ -1653,6 +1725,9 @@ class UsageWatchService : Service() {
                 setShowBadge(false)
             }
         )
+    }
+
+    private fun buildNotification(): Notification {
         val open = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),

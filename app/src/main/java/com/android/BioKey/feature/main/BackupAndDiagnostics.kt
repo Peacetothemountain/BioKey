@@ -27,27 +27,30 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.LocalAutofillHighlightBrush
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
-import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.maxLengthReject
 import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Unarchive
-import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Unarchive
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Surface
@@ -112,10 +115,12 @@ import com.android.BioKey.ui.security.ProtectDialogWindow
 import com.android.BioKey.ui.security.rejectObscuredTouches
 import com.android.BioKey.ui.theme.BioKeyMessageHost
 import com.android.BioKey.ui.theme.BioKeyMessages
-import com.android.BioKey.ui.theme.GroupInset
 import com.android.BioKey.ui.theme.DialogGap
 import com.android.BioKey.ui.theme.DialogSpacing
+import com.android.BioKey.ui.theme.GroupGap
+import com.android.BioKey.ui.theme.GroupInset
 import com.android.BioKey.ui.theme.KeyboardSafeDialog
+import com.android.BioKey.ui.theme.groupShape
 import com.android.BioKey.ui.theme.keepInViewWhileFocused
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -127,6 +132,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import com.android.BioKey.core.bestEffort
 
 /** Where Settings' backup flow is: choosing a password, opening a backup, confirming a restore. */
 private sealed interface BackupStep {
@@ -177,7 +183,7 @@ internal class PendingBackup : ViewModel() {
         if (password == null || !LockStateTracker.isOwnAppUnlocked()) {
             password?.fill(' ')
             viewModelScope.launch(Dispatchers.IO) { discard(app, uri) }
-            BioKeyMessages.show(app.getString(R.string.backup_cancelled), Icons.Default.ErrorOutline)
+            BioKeyMessages.show(app.getString(R.string.backup_cancelled), Icons.Rounded.ErrorOutline)
             return
         }
         val vault = SecurityVault.getInstance(app)
@@ -197,10 +203,10 @@ internal class PendingBackup : ViewModel() {
             }
             if (saved) {
                 DiagnosticLog.log("Settings backed up")
-                BioKeyMessages.show(app.getString(R.string.backup_saved), Icons.Default.CheckCircle)
+                BioKeyMessages.show(app.getString(R.string.backup_saved), Icons.Rounded.CheckCircle)
             } else {
                 withContext(Dispatchers.IO) { discard(app, uri) }
-                BioKeyMessages.show(app.getString(R.string.backup_save_failed), Icons.Default.ErrorOutline)
+                BioKeyMessages.show(app.getString(R.string.backup_save_failed), Icons.Rounded.ErrorOutline)
             }
         }
     }
@@ -219,6 +225,7 @@ internal class PendingBackup : ViewModel() {
  * The system file picker covers BioKey, which would end BioKey's session; each launch is
  * announced first ([LockStateTracker.beginOwnPicker]) so the session survives that one trip.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun rememberBackupActions(): BackupActions {
     val context = LocalContext.current
@@ -245,7 +252,7 @@ internal fun rememberBackupActions(): BackupActions {
         scope.launch {
             val file = withContext(Dispatchers.IO) { runCatching { read(context, uri) }.getOrNull() }
             if (file == null) {
-                BioKeyMessages.show(res.getString(R.string.backup_open_file_failed), Icons.Default.ErrorOutline)
+                BioKeyMessages.show(res.getString(R.string.backup_open_file_failed), Icons.Rounded.ErrorOutline)
             } else {
                 error = null
                 step = BackupStep.EnterPassword(file)
@@ -301,11 +308,11 @@ internal fun rememberBackupActions(): BackupActions {
                             is VaultBackup.WrongPasswordException -> error = res.getString(R.string.backup_wrong_password)
                             is VaultBackup.UnsupportedVersionException -> {
                                 step = null
-                                BioKeyMessages.show(res.getString(R.string.backup_newer_version), Icons.Default.ErrorOutline)
+                                BioKeyMessages.show(res.getString(R.string.backup_newer_version), Icons.Rounded.ErrorOutline)
                             }
                             else -> {
                                 step = null
-                                BioKeyMessages.show(res.getString(R.string.backup_not_a_backup), Icons.Default.ErrorOutline)
+                                BioKeyMessages.show(res.getString(R.string.backup_not_a_backup), Icons.Rounded.ErrorOutline)
                             }
                         }
                     }
@@ -317,54 +324,57 @@ internal fun rememberBackupActions(): BackupActions {
         )
         is BackupStep.ConfirmRestore -> KeyboardSafeDialog(
             onDismissRequest = { step = null },
-            icon = { Icon(Icons.Default.Unarchive, contentDescription = null) },
+            icon = { Icon(Icons.Rounded.Unarchive, contentDescription = null) },
             title = { PassphraseDialogTitle(stringResource(R.string.backup_confirm_restore_title)) },
             confirmButton = {
-                TextButton(onClick = {
-                    // Closed first, so a second tap can't restore twice.
-                    step = null
-                    // A restore replaces every lock and setting at once: the owner's to do, with a face or
-                    // fingerprint (the screen lock where none is set up).
-                    val restore = {
-                    // Off the main thread (restoring sweeps notifications), and in the backup's
-                    // scope, so leaving Settings meanwhile doesn't stop it halfway to its message.
-                    val app = activity.applicationContext
-                    pending.viewModelScope.launch {
-                        // Checked again as it runs: a face or fingerprint change recorded meanwhile refuses it.
-                        if (withContext(Dispatchers.Default) { UnlockAttempts.holding(app) }) {
-                            BioKeyMessages.show(heldRefused(app, UnlockAttempts.heldUntil(app) ?: 0L), Icons.Default.ErrorOutline)
-                            return@launch
-                        }
-                        val restored = try {
-                            withContext(Dispatchers.Default) { vault.restoreState(current.state) }
-                            true
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            false
-                        }
-                        if (restored) {
-                            // Let auto-sort go through the restored profiles on the next unlock.
-                            InstalledAppsCache.autoSortedVersion = -1
-                            BioKeyMessages.show(res.getString(R.string.backup_restored), Icons.Default.CheckCircle)
-                            // A backup never holds a passphrase: if it turned on "Face or fingerprint
-                            // only" with none set here, the screen lock is the fallback, and the owner is told.
-                            pending.passphraseNotice = withContext(Dispatchers.Default) {
-                                needsPassphraseNotice(
-                                    biometricOnly = vault.biometricOnlyFlow.value,
-                                    passphraseSet = OwnerPassphrase.isSet(app),
-                                    strongBiometric = SecurityEngine.hasStrongBiometric(app)
-                                )
+                TextButton(
+                    onClick = {
+                        // Closed first, so a second tap can't restore twice.
+                        step = null
+                        // A restore replaces every lock and setting at once: the owner's to do, with a face or
+                        // fingerprint (the screen lock where none is set up).
+                        val restore: () -> Unit = {
+                        // Off the main thread (restoring sweeps notifications), and in the backup's
+                        // scope, so leaving Settings meanwhile doesn't stop it halfway to its message.
+                        val app = activity.applicationContext
+                        pending.viewModelScope.launch {
+                            // Checked again as it runs: a face or fingerprint change recorded meanwhile refuses it.
+                            if (withContext(Dispatchers.Default) { UnlockAttempts.holding(app) }) {
+                                BioKeyMessages.show(heldRefused(app, UnlockAttempts.heldUntil(app) ?: 0L), Icons.Rounded.ErrorOutline)
+                                return@launch
                             }
-                        } else {
-                            BioKeyMessages.show(res.getString(R.string.backup_restore_failed), Icons.Default.ErrorOutline)
+                            val restored = try {
+                                withContext(Dispatchers.Default) { vault.restoreState(current.state) }
+                                true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (restored) {
+                                // Let auto-sort go through the restored profiles on the next unlock.
+                                InstalledAppsCache.autoSortedVersion = -1
+                                BioKeyMessages.show(res.getString(R.string.backup_restored), Icons.Rounded.CheckCircle)
+                                // A backup never holds a passphrase: if it turned on "Face or fingerprint
+                                // only" with none set here, the screen lock is the fallback, and the owner is told.
+                                pending.passphraseNotice = withContext(Dispatchers.Default) {
+                                    needsPassphraseNotice(
+                                        biometricOnly = vault.biometricOnlyFlow.value,
+                                        passphraseSet = OwnerPassphrase.isSet(app),
+                                        strongBiometric = SecurityEngine.hasStrongBiometric(app)
+                                    )
+                                }
+                            } else {
+                                BioKeyMessages.show(res.getString(R.string.backup_restore_failed), Icons.Rounded.ErrorOutline)
+                            }
                         }
-                    }
-                    }
-                    confirmOwner(activity, res.getString(R.string.backup_confirm_restore_prompt), silencesRecords = true) { restore() }
-                }) { Text(stringResource(R.string.backup_restore)) }
+                        }
+                        confirmOwner(activity, res.getString(R.string.backup_confirm_restore_prompt), silencesRecords = true) { restore() }
+                    },
+                    shapes = ButtonDefaults.shapes()
+                ) { Text(stringResource(R.string.backup_restore)) }
             },
-            dismissButton = { TextButton(onClick = { step = null }) { Text(stringResource(R.string.prompt_cancel)) } }
+            dismissButton = { TextButton(onClick = { step = null }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } }
         ) {
             Text(stringResource(R.string.backup_confirm_restore_text))
         }
@@ -375,19 +385,22 @@ internal fun rememberBackupActions(): BackupActions {
     if (pending.passphraseNotice) {
         KeyboardSafeDialog(
             onDismissRequest = { pending.passphraseNotice = false },
-            icon = { Icon(Icons.Default.Key, contentDescription = null) },
+            icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
             title = { PassphraseDialogTitle(stringResource(R.string.backup_restored_no_passphrase_title)) },
             confirmButton = {
-                TextButton(onClick = {
-                    // Said once, whichever way it's answered.
-                    pending.passphraseNotice = false
-                    // As Settings' own "Passphrase" row: a face or fingerprint first, and not within
-                    // a day of a face or fingerprint change or a reset.
-                    confirmOwner(activity, res.getString(R.string.passphrase_set_title), silencesRecords = true) { settingPassphrase = true }
-                }) { Text(stringResource(R.string.passphrase_set_title)) }
+                TextButton(
+                    onClick = {
+                        // Said once, whichever way it's answered.
+                        pending.passphraseNotice = false
+                        // As Settings' own "Passphrase" row: a face or fingerprint first, and not within
+                        // a day of a face or fingerprint change or a reset.
+                        confirmOwner(activity, res.getString(R.string.passphrase_set_title), silencesRecords = true) { settingPassphrase = true }
+                    },
+                    shapes = ButtonDefaults.shapes()
+                ) { Text(stringResource(R.string.passphrase_set_title)) }
             },
             dismissButton = {
-                TextButton(onClick = { pending.passphraseNotice = false }) { Text(stringResource(R.string.common_not_now)) }
+                TextButton(onClick = { pending.passphraseNotice = false }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_not_now)) }
             }
         ) {
             Text(stringResource(R.string.backup_restored_no_passphrase_text))
@@ -398,7 +411,7 @@ internal fun rememberBackupActions(): BackupActions {
             changing = false,
             onSaved = {
                 settingPassphrase = false
-                BioKeyMessages.show(res.getString(R.string.passphrase_saved), Icons.Default.CheckCircle)
+                BioKeyMessages.show(res.getString(R.string.passphrase_saved), Icons.Rounded.CheckCircle)
             },
             onRemove = { settingPassphrase = false },
             onDismiss = { settingPassphrase = false }
@@ -430,7 +443,7 @@ internal fun needsPassphraseNotice(biometricOnly: Boolean, passphraseSet: Boolea
 internal fun beginRestore(context: Context, openPicker: () -> Unit): Boolean {
     val until = UnlockAttempts.heldUntil(context)
     if (until != null) {
-        BioKeyMessages.show(heldRefused(context, until), Icons.Default.ErrorOutline)
+        BioKeyMessages.show(heldRefused(context, until), Icons.Rounded.ErrorOutline)
         return false
     }
     openPicker()
@@ -443,14 +456,14 @@ private fun openPicker(res: Resources, launch: () -> Unit): Result<Unit> {
     return runCatching(launch).onFailure {
         // No file picker on this phone (or it's disabled).
         LockStateTracker.onOwnAppResumed()
-        BioKeyMessages.show(res.getString(R.string.backup_no_file_picker), Icons.Default.ErrorOutline)
+        BioKeyMessages.show(res.getString(R.string.backup_no_file_picker), Icons.Rounded.ErrorOutline)
     }
 }
 
 /** Deletes the file the picker created for a backup that wasn't written. */
 private fun discard(context: Context, uri: Uri) {
     if (runCatching { validateBackupUri(context, uri) }.isFailure) return
-    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+    bestEffort { DocumentsContract.deleteDocument(context.contentResolver, uri) }
 }
 
 /**
@@ -556,6 +569,7 @@ internal fun backupPasswordMismatch(first: CharSequence, again: CharSequence, fi
  * password they hold, and a new one is handed over on confirming, so it can be kept and filled in
  * at restore. [onEdited]: something was typed (a wrong-password [error] can go).
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PasswordDialog(
     title: String,
@@ -601,7 +615,7 @@ internal fun PasswordDialog(
         if (busy) return
         if (creating && !lengthOk) {
             tooShortSaid = true
-            runCatching { firstFocus.requestFocus() }
+            bestEffort { firstFocus.requestFocus() }
             return
         }
         if (creating && !first.text.contentEquals(again.text)) {
@@ -623,7 +637,7 @@ internal fun PasswordDialog(
     // nothing else may look focused): the cursor back in its field, the keyboard up.
     LaunchedEffect(busy) {
         if (busy) return@LaunchedEffect
-        runCatching { (if (againLast) againFocus else firstFocus).requestFocus() }
+        bestEffort { (if (againLast) againFocus else firstFocus).requestFocus() }
         keyboard?.show()
     }
     // However the dialog goes (confirmed, cancelled, the page leaving), what was typed goes with it.
@@ -637,13 +651,13 @@ internal fun PasswordDialog(
     KeyboardSafeDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         // The icon of its row in BioKey's settings: saving a backup, or opening one.
-        icon = { Icon(if (creating) Icons.Default.Archive else Icons.Default.Unarchive, contentDescription = null) },
+        icon = { Icon(if (creating) Icons.Rounded.Archive else Icons.Rounded.Unarchive, contentDescription = null) },
         title = { PassphraseDialogTitle(title) },
         busy = busy,
         confirmButton = {
-            TextButton(onClick = { confirm() }, enabled = ready) { Text(confirmLabel) }
+            TextButton(onClick = { confirm() }, enabled = ready, shapes = ButtonDefaults.shapes()) { Text(confirmLabel) }
         },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.prompt_cancel)) } }
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } }
     ) {
         Text(text)
         DialogGap(DialogSpacing.Part)
@@ -670,17 +684,17 @@ internal fun PasswordDialog(
                                 )
                             },
                             isError = firstError != null,
-                            inputTransformation = InputTransformation.maxLength(VaultBackup.MAX_PASSWORD_LENGTH).then(edited),
+                            inputTransformation = InputTransformation.maxLengthReject(VaultBackup.MAX_PASSWORD_LENGTH).then(edited),
                             textObfuscationMode = obfuscation,
                             keyboardOptions = BackupPasswordKeyboard.copy(imeAction = if (creating) ImeAction.Next else ImeAction.Done),
                             onKeyboardAction = KeyboardActionHandler {
                                 when {
                                     !creating -> confirm()
-                                    lengthOk -> runCatching { againFocus.requestFocus() }
+                                    lengthOk -> bestEffort { againFocus.requestFocus() }
                                     else -> tooShortSaid = true
                                 }
                             },
-                            shape = CircleShape,
+                            shape = MaterialTheme.shapes.large,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(firstFocus)
@@ -706,12 +720,12 @@ internal fun PasswordDialog(
                                 enabled = !busy,
                                 label = { Text(stringResource(R.string.backup_password_again)) },
                                 isError = mismatch,
-                                inputTransformation = InputTransformation.maxLength(VaultBackup.MAX_PASSWORD_LENGTH).then(edited),
+                                inputTransformation = InputTransformation.maxLengthReject(VaultBackup.MAX_PASSWORD_LENGTH).then(edited),
                                 textObfuscationMode = obfuscation,
                                 keyboardOptions = BackupPasswordKeyboard.copy(imeAction = ImeAction.Done),
                                 // Done goes on when it can; otherwise what's wrong is said, and the keyboard stays.
                                 onKeyboardAction = KeyboardActionHandler { confirm() },
-                                shape = CircleShape,
+                                shape = MaterialTheme.shapes.large,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .focusRequester(againFocus)
@@ -742,7 +756,7 @@ private val BackupPasswordKeyboard = KeyboardOptions(keyboardType = KeyboardType
  * The diagnostic log, newest first, as a full-screen page (like the app picker), with Share
  * (Android's share sheet, so the user picks where it goes) and Delete.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -758,9 +772,27 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
     val locale = LocalConfiguration.current.locales[0]
     val time = remember(locale) { SimpleDateFormat(diagnosticTimePattern(locale, DateFormat.is24HourFormat(context)), locale) }
     // Each line as the owner reads it: BioKey and the apps it names by name (the shared log keeps package names).
-    val labels = remember { HashMap<String, String?>() }
-    val lines = remember(entries) {
-        entries.map { entry -> diagnosticLineForDisplay(entry.text, context.packageName) { pkg -> labels.getOrPut(pkg) { installedLabel(context, pkg) } } }
+    // Seed from in-memory cache for zero-IPC first frame, then resolve any remaining package names off-thread.
+    var labels by remember {
+        mutableStateOf<Map<String, String?>>(InstalledAppsCache.apps.associate { it.packageName to it.label })
+    }
+    LaunchedEffect(entries) {
+        val missing = LinkedHashSet<String>()
+        for (entry in entries) {
+            for (match in PACKAGE_IN_LINE.findAll(entry.text)) {
+                val pkg = match.value
+                if (pkg != context.packageName && pkg !in labels) missing += pkg
+            }
+        }
+        if (missing.isNotEmpty()) {
+            val resolved = withContext(Dispatchers.IO) {
+                missing.associateWith { pkg -> installedLabel(context, pkg) }
+            }
+            labels = labels + resolved
+        }
+    }
+    val lines = remember(entries, labels) {
+        entries.map { entry -> diagnosticLineForDisplay(entry.text, context.packageName) { pkg -> labels[pkg] } }
     }
     var confirmDelete by remember { mutableStateOf(false) }
     val logActivity = LocalActivity.current
@@ -782,37 +814,44 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                         .rejectObscuredTouches()
                 ) {
                     TopAppBar(
-                        title = { Text(stringResource(R.string.diagnostics_title)) },
+                        title = { Text(stringResource(R.string.diagnostics_title), style = MaterialTheme.typography.titleLargeEmphasized) },
                         navigationIcon = {
-                            IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = stringResource(R.string.common_close)) }
+                            IconButton(onClick = onDismiss, shapes = IconButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.common_close))
+                            }
                         },
                         actions = {
-                            IconButton(onClick = {
-                                // It names locked apps and their unlocks: the owner's to send, not only the screen lock's.
-                                confirmOwner(logActivity, res.getString(R.string.diagnostics_share_prompt), screenLockIfSensorUnusable = true) {
-                                    share(context)
-                                }
-                            }, enabled = entries.isNotEmpty()) {
-                                Icon(Icons.Default.Share, contentDescription = stringResource(R.string.diagnostics_share))
+                            IconButton(
+                                onClick = {
+                                    // It names locked apps and their unlocks: the owner's to send, not only the screen lock's.
+                                    confirmOwner(logActivity, res.getString(R.string.diagnostics_share_prompt), screenLockIfSensorUnusable = true) {
+                                        share(context)
+                                    }
+                                },
+                                enabled = entries.isNotEmpty(),
+                                shapes = IconButtonDefaults.shapes()
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.diagnostics_share))
                             }
                             IconButton(
-                                onClick = { if (heldUntil != null) BioKeyMessages.show(heldRefused(context, heldUntil), Icons.Default.ErrorOutline) else confirmDelete = true },
+                                onClick = { if (heldUntil != null) BioKeyMessages.show(heldRefused(context, heldUntil), Icons.Rounded.ErrorOutline) else confirmDelete = true },
                                 enabled = entries.isNotEmpty(),
+                                shapes = IconButtonDefaults.shapes(),
                                 modifier = if (heldUntil != null) Modifier.alpha(0.38f) else Modifier
                             ) {
-                                Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.diagnostics_delete))
+                                Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.diagnostics_delete))
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
                     )
                     LazyColumn(
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(start = GroupInset + 8.dp, end = GroupInset + 8.dp, top = 0.dp, bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        contentPadding = PaddingValues(start = GroupInset, end = GroupInset, top = 0.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(GroupGap)
                     ) {
                         // What the log is: read once, then scrolled away with the list, leaving it the screen.
                         item(key = "intro") {
-                            Column {
+                            Column(Modifier.padding(horizontal = 8.dp)) {
                                 Text(
                                     text = stringResource(R.string.diagnostics_explanation),
                                     style = MaterialTheme.typography.bodyMedium,
@@ -826,23 +865,41 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                                         modifier = Modifier.padding(top = 8.dp)
                                     )
                                 }
-                                Spacer(Modifier.height(8.dp))
+                                Spacer(Modifier.height(12.dp))
                             }
                         }
                         if (entries.isEmpty()) {
                             item {
-                                Text(
-                                    text = stringResource(if (DiagnosticLog.isEnabled()) R.string.diagnostics_empty else R.string.diagnostics_off),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = stringResource(if (DiagnosticLog.isEnabled()) R.string.diagnostics_empty else R.string.diagnostics_off),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp)
+                                    )
+                                }
                             }
                         }
                         itemsIndexed(entries, key = { i, _ -> keys[i] }) { i, entry ->
-                            // Its time and what happened, read as one.
-                            Column(Modifier.semantics(mergeDescendants = true) { }) {
-                                Text(time.format(Date(entry.at)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                Text(lines[i], style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
+                            // Its time and what happened, read as one, in a segmented expressive card.
+                            Surface(
+                                shape = groupShape(i, entries.size),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    Modifier
+                                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                                        .semantics(mergeDescendants = true) { }
+                                ) {
+                                    Text(time.format(Date(entry.at)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(lines[i], style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
+                                }
                             }
                         }
                     }
@@ -856,7 +913,7 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
     if (confirmDelete) {
         KeyboardSafeDialog(
             onDismissRequest = { confirmDelete = false },
-            icon = { Icon(Icons.Default.Delete, contentDescription = null) },
+            icon = { Icon(Icons.Rounded.Delete, contentDescription = null) },
             title = { PassphraseDialogTitle(stringResource(R.string.diagnostics_delete_title)) },
             confirmButton = {
                 DestructiveTextButton(stringResource(R.string.common_delete), onClick = {
@@ -865,7 +922,7 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                     confirmOwner(logActivity, res.getString(R.string.diagnostics_delete_prompt), silencesRecords = true) { DiagnosticLog.clear() }
                 })
             },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.prompt_cancel)) } }
+            dismissButton = { TextButton(onClick = { confirmDelete = false }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } }
         ) {
             Text(stringResource(R.string.diagnostics_delete_text))
         }
@@ -908,5 +965,5 @@ private fun share(context: Context) {
     runCatching { context.startActivity(Intent.createChooser(send, context.getString(R.string.diagnostics_share_chooser))) }
         // Recorded once it's been offered to another app (Android doesn't say if it was sent).
         .onSuccess { ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.LOG_SHARED) }
-        .onFailure { BioKeyMessages.show(context.getString(R.string.diagnostics_share_failed), Icons.Default.ErrorOutline) }
+        .onFailure { BioKeyMessages.show(context.getString(R.string.diagnostics_share_failed), Icons.Rounded.ErrorOutline) }
 }

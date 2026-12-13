@@ -92,7 +92,7 @@ description: BioKey collects no data and has no internet access. What it can see
 
 <div class="prose" markdown="block">
 
-This policy describes BioKey 2.0.1 and later, as published on Google Play (`com.nbdesigns.biokey`) and built from its source code at [github.com/Peacetothemountain/BioKey](https://github.com/Peacetothemountain/BioKey). Earlier versions keep less (they have no passphrase and no unlock-proof key); the policy for each is in the repository’s history.
+This policy describes BioKey 2.0.1 and later, as published on Google Play (`com.nbdesigns.biokey`) and built from its source code at [github.com/Peacetothemountain/BioKey](https://github.com/Peacetothemountain/BioKey){: rel="noopener noreferrer"}. Earlier versions keep less (they have no passphrase and no unlock-proof key); the policy for each is in the repository’s history.
 
 <h2 id="what-biokey-can-see">What BioKey can see, and why</h2>
 
@@ -245,15 +245,15 @@ BioKey isn’t directed at children under 13, and it collects no personal inform
 
 <h2 id="security">Security</h2>
 
-BioKey’s own screens can’t be captured in screenshots or recordings, are hidden from Recents previews, and ignore touches that come through windows other apps draw over them. On Android 14 and later, they are hidden from accessibility services that aren’t real accessibility tools. No app lock running as a regular app can defend against everything (a rooted phone, or a computer connected with developer access, for example); BioKey’s limits are listed at [github.com/Peacetothemountain/BioKey#limits](https://github.com/Peacetothemountain/BioKey#limits).
+BioKey’s own screens can’t be captured in screenshots or recordings, are hidden from Recents previews, and ignore touches that come through windows other apps draw over them. On Android 14 and later, they are hidden from accessibility services that aren’t real accessibility tools. No app lock running as a regular app can defend against everything (a rooted phone, or a computer connected with developer access, for example); BioKey’s limits are listed at [github.com/Peacetothemountain/BioKey#limits](https://github.com/Peacetothemountain/BioKey#limits){: rel="noopener noreferrer"}.
 
-If you find a security problem, please report it privately to [support.nbdesigns@gmail.com](mailto:support.nbdesigns@gmail.com) (see [the security policy](https://github.com/Peacetothemountain/BioKey/blob/main/SECURITY.md)).
+If you find a security problem, please report it privately to [support.nbdesigns@gmail.com](mailto:support.nbdesigns@gmail.com) (see [the security policy](https://github.com/Peacetothemountain/BioKey/blob/main/SECURITY.md){: rel="noopener noreferrer"}).
 
 This policy is linked from BioKey’s settings (About, then Privacy policy) and from each explanation BioKey shows before asking for a permission.
 
 <h2 id="changes">Changes to this policy</h2>
 
-If this policy changes, the new version will be published at [peacetothemountain.github.io/BioKey/privacy](https://peacetothemountain.github.io/BioKey/privacy/) and in the `PRIVACY.md` file of BioKey’s repository, with a new effective date. Earlier versions stay in the repository’s history. If a change ever meant BioKey handling your data in a new way, the app would tell you before it happened.
+If this policy changes, the new version will be published at [peacetothemountain.github.io/BioKey/privacy]({{ '/privacy/' | relative_url }}) and in the `PRIVACY.md` file of BioKey’s repository, with a new effective date. Earlier versions stay in the repository’s history. If a change ever meant BioKey handling your data in a new way, the app would tell you before it happened.
 
 <h2 id="contact">Contact</h2>
 

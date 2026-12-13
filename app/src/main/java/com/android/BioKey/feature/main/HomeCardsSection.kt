@@ -6,16 +6,18 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Fingerprint
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.NoEncryption
-import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NoEncryption
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
@@ -44,6 +46,7 @@ import com.android.BioKey.ui.theme.GroupRow
  * while the owner was away, apps unlocked now), all of them, the one urgent card leading
  * ([homeCardOrder]), then at most one calm [offer] ([HomeOffer]). Only one is urgent at a time.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 internal fun LazyListScope.homeCards(
     mode: ProtectionEngine.Mode,
     look: ProtectionLook,
@@ -96,7 +99,7 @@ internal fun LazyListScope.homeCards(
                     count = 1,
                     title = stringResource(R.string.home_alerts_off_title),
                     subtitle = stringResource(R.string.home_alerts_off_text),
-                    icon = Icons.Default.NotificationsOff,
+                    icon = Icons.Rounded.NotificationsOff,
                     iconTint = MaterialTheme.colorScheme.onErrorContainer,
                     iconContainer = MaterialTheme.colorScheme.errorContainer,
                     onClick = notifications::requestOrOpenSettings
@@ -123,7 +126,7 @@ internal fun LazyListScope.homeCards(
                 modifier = Modifier.animateItem()
             ) {
                 if (paused) {
-                    FilledTonalButton(onClick = onProtectionAction) { Text(action) }
+                    FilledTonalButton(onClick = onProtectionAction, shapes = ButtonDefaults.shapes()) { Text(action) }
                 } else {
                     // Switched off in Accessibility (maybe on purpose): the owner can stop the
                     // reminders until it's back on. Not offered for a crash or a missing permission.
@@ -132,6 +135,7 @@ internal fun LazyListScope.homeCards(
                         // Only strengthens: no authentication.
                         TextButton(
                             onClick = { homeViewModel.resumeReminders() },
+                            shapes = ButtonDefaults.shapes(),
                             colors = cardText
                         ) { Text(stringResource(R.string.home_remind_me)) }
                     } else if (mode == ProtectionEngine.Mode.OFF) {
@@ -139,9 +143,10 @@ internal fun LazyListScope.homeCards(
                             onClick = {
                                 confirmOwner(activity, res.getString(R.string.home_confirm_stop_reminding)) {
                                     homeViewModel.stopReminders()
-                                    BioKeyMessages.show(res.getString(R.string.home_reminders_stopped), Icons.Default.NotificationsOff)
+                                    BioKeyMessages.show(res.getString(R.string.home_reminders_stopped), Icons.Rounded.NotificationsOff)
                                 }
                             },
+                            shapes = ButtonDefaults.shapes(),
                             colors = cardText
                         ) { Text(stringResource(R.string.home_stop_reminding)) }
                     }
@@ -158,7 +163,7 @@ internal fun LazyListScope.homeCards(
             val context = LocalContext.current
             val urgentHere = urgent == UrgentCard.NO_SCREEN_LOCK
             ActionCard(
-                icon = Icons.Default.NoEncryption,
+                icon = Icons.Rounded.NoEncryption,
                 title = stringResource(R.string.home_no_screen_lock_title),
                 subtitle = stringResource(R.string.home_no_screen_lock_text),
                 urgent = urgentHere,
@@ -166,7 +171,7 @@ internal fun LazyListScope.homeCards(
             ) {
                 val add: () -> Unit = { IntentNavigationHelper.openScreenLockSetup(context) }
                 if (urgentHere) UrgentButton(stringResource(R.string.home_no_screen_lock_action), onClick = add)
-                else FilledTonalButton(onClick = add) { Text(stringResource(R.string.home_no_screen_lock_action)) }
+                else FilledTonalButton(onClick = add, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.home_no_screen_lock_action)) }
             }
         }
     }
@@ -178,7 +183,7 @@ internal fun LazyListScope.homeCards(
         item(key = "alerts_muted") {
             val context = LocalContext.current
             ActionCard(
-                icon = Icons.Default.NotificationsOff,
+                icon = Icons.Rounded.NotificationsOff,
                 title = stringResource(R.string.home_alerts_muted_title),
                 subtitle = stringResource(R.string.home_alerts_muted_text),
                 urgent = alertsUrgent,
@@ -186,7 +191,7 @@ internal fun LazyListScope.homeCards(
             ) {
                 val open: () -> Unit = { IntentNavigationHelper.openChannelSettings(context, UnlockAttempts.mutedChannel(context)) }
                 if (alertsUrgent) UrgentButton(stringResource(R.string.common_turn_on), onClick = open)
-                else FilledTonalButton(onClick = open) { Text(stringResource(R.string.common_turn_on)) }
+                else FilledTonalButton(onClick = open, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_turn_on)) }
             }
         }
     }
@@ -230,12 +235,12 @@ internal fun LazyListScope.homeCards(
             BoxWithConstraints(Modifier.animateItem()) {
                 ActionCard(
                     // Auto-sort's own icon, as on its row in Settings.
-                    icon = Icons.Default.AutoAwesome,
+                    icon = Icons.Rounded.AutoAwesome,
                     title = pluralStringResource(R.plurals.home_auto_sort_title, count, count),
                     subtitle = pluralStringResource(R.plurals.home_auto_sort_text, count, count, setting),
                     roomBeside = maxWidth >= AutoSortBesideWidth
                 ) {
-                    TextButton(onClick = { homeViewModel.dismissAutoSortNote() }) { Text(stringResource(R.string.home_auto_sort_got_it)) }
+                    TextButton(onClick = { homeViewModel.dismissAutoSortNote() }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.home_auto_sort_got_it)) }
                 }
             }
         }
@@ -261,16 +266,17 @@ internal fun LazyListScope.homeCards(
     // sensor: locked apps take the PIN every time, and Face or fingerprint only can't be used.
     // Put away, it comes back if the screen lock is removed (every face and fingerprint goes with it).
     if (offer == HomeOffer.ADD_BIOMETRIC) {
-        item(key = "add_biometric") {
+        item(key = "add_biometric", contentType = "home_card") {
             val context = LocalContext.current
+            val titleRes = remember(context) { UnlockMethods.addBiometricTitle(context) }
             ActionCard(
-                icon = Icons.Default.Fingerprint,
-                title = stringResource(UnlockMethods.addBiometricTitle(context)),
+                icon = Icons.Rounded.Fingerprint,
+                title = stringResource(titleRes),
                 subtitle = stringResource(R.string.card_add_biometric_text),
                 modifier = Modifier.animateItem()
             ) {
-                TextButton(onClick = { homeViewModel.dismissAddBiometric() }) { Text(stringResource(R.string.card_add_biometric_no_thanks)) }
-                FilledTonalButton(onClick = { IntentNavigationHelper.openBiometricEnroll(context) }) {
+                TextButton(onClick = { homeViewModel.dismissAddBiometric() }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.card_add_biometric_no_thanks)) }
+                FilledTonalButton(onClick = { IntentNavigationHelper.openBiometricEnroll(context) }, shapes = ButtonDefaults.shapes()) {
                     Text(stringResource(R.string.card_add_biometric_action))
                 }
             }
@@ -282,19 +288,20 @@ internal fun LazyListScope.homeCards(
         item(key = "lock_settings") {
             val res = LocalResources.current
             ActionCard(
-                icon = Icons.Default.Lock,
+                icon = Icons.Rounded.Lock,
                 title = stringResource(R.string.settings_lock_settings_title),
                 subtitle = stringResource(R.string.settings_lock_settings_summary),
                 modifier = Modifier.animateItem()
             ) {
-                TextButton(onClick = { homeViewModel.dismissLockSettings() }) { Text(stringResource(R.string.common_not_now)) }
+                TextButton(onClick = { homeViewModel.dismissLockSettings() }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.common_not_now)) }
                 // "Lock it" says what in full to a screen reader, wherever focus lands first.
                 val lockDescription = stringResource(R.string.settings_lock_settings_title)
                 FilledTonalButton(
                     onClick = {
                         val undo = vault.lockSettingsApp()
-                        BioKeyMessages.show(res.getString(R.string.settings_lock_settings_done), Icons.Default.Lock, actionLabel = res.getString(R.string.common_undo), onAction = undo)
+                        BioKeyMessages.show(res.getString(R.string.settings_lock_settings_done), Icons.Rounded.Lock, actionLabel = res.getString(R.string.common_undo), onAction = undo)
                     },
+                    shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.semantics { contentDescription = lockDescription }
                 ) { Text(stringResource(R.string.settings_lock_action)) }
             }

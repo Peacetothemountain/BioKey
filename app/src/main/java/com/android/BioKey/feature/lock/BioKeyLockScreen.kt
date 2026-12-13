@@ -29,8 +29,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -101,6 +103,7 @@ private const val COVER_FADE_MS = 150
  * entry ([PassphraseEntry]) takes the buttons' place, above the keyboard. Without it (null), the
  * screen is as it always was.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun BioKeyLockScreen(
     onUnlockClicked: () -> Unit,
@@ -188,9 +191,9 @@ fun BioKeyLockScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (entryOpen && passphrase != null) {
+                        if (entryOpen) {
                             PassphraseEntry(
-                                passphrase, onPassphraseSubmit, Modifier.fillMaxWidth(),
+                                checkNotNull(passphrase), onPassphraseSubmit, Modifier.fillMaxWidth(),
                                 compactTitle = if (compact) stringResource(R.string.brand_name) else null,
                                 // All of it above the keyboard: the line under the field included.
                                 roomHeight = if (compact) roomHigh.coerceAtLeast(0.dp) else Dp.Infinity
@@ -199,7 +202,7 @@ fun BioKeyLockScreen(
                             if (!isPermanentLockout || canLockPhone) {
                                 Button(
                                     onClick = if (isPermanentLockout) onLockDeviceClicked else onUnlockClicked,
-                                    shape = CircleShape,
+                                    shapes = ButtonDefaults.shapes(),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 56.dp)
@@ -209,13 +212,13 @@ fun BioKeyLockScreen(
                                         // In sp, as the cover's: it grows with the text.
                                         val density = LocalDensity.current
                                         Icon(
-                                            Icons.Default.Fingerprint,
+                                            Icons.Rounded.Fingerprint,
                                             contentDescription = null,
                                             modifier = Modifier.size(with(density) { LockCoverView.UNLOCK_GLYPH_SP.sp.toDp() })
                                         )
                                         Spacer(Modifier.width(with(density) { LockCoverView.UNLOCK_GLYPH_GAP_SP.sp.toDp() }))
                                     }
-                                    Text(stringResource(if (isPermanentLockout) R.string.lock_screen_lock_phone else R.string.lock_screen_unlock), style = MaterialTheme.typography.titleMedium)
+                                    Text(stringResource(if (isPermanentLockout) R.string.lock_screen_lock_phone else R.string.lock_screen_unlock), style = MaterialTheme.typography.titleMediumEmphasized)
                                 }
                             }
                             if (passphrase != null && passphrase.offered) {
@@ -237,6 +240,7 @@ fun BioKeyLockScreen(
  * words always show; past that they scroll. With [stepAside] (the passphrase's entry open) they
  * step aside altogether instead, as the cover's do: a sliver of them is worth less than the field.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun LockedMessage(lockedTitle: String, statusMessage: String?, room: Dp, stepAside: Boolean, modifier: Modifier = Modifier) {
     val status = statusMessage?.takeIf { it.isNotBlank() }
@@ -247,7 +251,7 @@ private fun LockedMessage(lockedTitle: String, statusMessage: String?, room: Dp,
                 // Said in words too, not only by the mark (screen readers hear the pane title).
                 Text(
                     lockedTitle,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMediumEmphasized,
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center,
                     // Heard as the pane title, so nothing here for screen readers; tests find it.

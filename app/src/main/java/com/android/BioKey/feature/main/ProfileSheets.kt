@@ -25,51 +25,55 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FolderOff
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.ScreenLockPortrait
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.filled.AccountBalance
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Photo
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Work
+import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AccountBalance
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOff
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhonelinkLock
+import androidx.compose.material.icons.rounded.Photo
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.ScreenLockPortrait
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,6 +89,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
@@ -107,9 +112,14 @@ import com.android.BioKey.R
 import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.security.LockStateTracker
+import com.android.BioKey.core.security.OwnerPassphrase
+import com.android.BioKey.core.security.SecurityEngine
+import com.android.BioKey.core.security.SecurityVault
+import com.android.BioKey.core.security.UnlockMethods
 import com.android.BioKey.ui.security.ProtectDialogWindow
 import com.android.BioKey.ui.security.rejectObscuredTouches
 import com.android.BioKey.ui.theme.BioKeyMessageHost
+import com.android.BioKey.ui.theme.BioKeySwitch
 import com.android.BioKey.ui.theme.Group
 import com.android.BioKey.ui.theme.GroupGap
 import com.android.BioKey.ui.theme.GroupInset
@@ -121,26 +131,31 @@ import com.android.BioKey.ui.theme.DialogGap
 import com.android.BioKey.ui.theme.DialogSpacing
 import com.android.BioKey.ui.theme.KeyboardSafeDialog
 import com.android.BioKey.ui.theme.keepInViewWhileFocused
+import com.android.BioKey.ui.theme.rememberExpandedSheetState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.android.BioKey.core.bestEffort
 
 /** A profile's icon: [key] is what's saved, [label] what TalkBack reads in the icon picker. */
 internal class ProfileIcon(val key: String, val vector: ImageVector, @param:StringRes val label: Int)
 
-internal val PROFILE_ICONS: List<ProfileIcon> = listOf(
-    // Saved as "shield" (it once was one): a person now, so no profile wears the shield that says
-    // protection is on. Personal's icon.
-    ProfileIcon("shield", Icons.Default.Person, R.string.profile_icon_shield),
-    ProfileIcon("finance", Icons.Default.AccountBalance, R.string.profile_icon_bank),
-    ProfileIcon("social", Icons.AutoMirrored.Filled.Chat, R.string.profile_icon_chat),
-    ProfileIcon("work", Icons.Default.Work, R.string.profile_icon_briefcase),
-    ProfileIcon("privacy", Icons.Default.VisibilityOff, R.string.profile_icon_hidden),
-    ProfileIcon("photos", Icons.Default.Photo, R.string.profile_icon_photo),
-    ProfileIcon("health", Icons.Default.Favorite, R.string.profile_icon_heart),
-    ProfileIcon("lock", Icons.Default.Lock, R.string.profile_icon_lock),
-    // A new profile's: a plain folder of apps, saying nothing about them.
-    ProfileIcon("folder", Icons.Default.Folder, R.string.profile_icon_folder)
-)
+internal val PROFILE_ICONS: List<ProfileIcon> by lazy {
+    listOf(
+        // Saved as "shield" (it once was one): a person now, so no profile wears the shield that says
+        // protection is on. Personal's icon.
+        ProfileIcon("shield", Icons.Rounded.Person, R.string.profile_icon_shield),
+        ProfileIcon("finance", Icons.Rounded.AccountBalance, R.string.profile_icon_bank),
+        ProfileIcon("social", Icons.AutoMirrored.Rounded.Chat, R.string.profile_icon_chat),
+        ProfileIcon("work", Icons.Rounded.Work, R.string.profile_icon_briefcase),
+        ProfileIcon("privacy", Icons.Rounded.VisibilityOff, R.string.profile_icon_hidden),
+        ProfileIcon("photos", Icons.Rounded.Photo, R.string.profile_icon_photo),
+        ProfileIcon("health", Icons.Rounded.Favorite, R.string.profile_icon_heart),
+        ProfileIcon("lock", Icons.Rounded.Lock, R.string.profile_icon_lock),
+        // A new profile's: a plain folder of apps, saying nothing about them.
+        ProfileIcon("folder", Icons.Rounded.Folder, R.string.profile_icon_folder)
+    )
+}
 
 /**
  * What a new profile starts with: one no built-in profile wears (Personal, Finance, Social and
@@ -152,8 +167,8 @@ internal const val NEW_PROFILE_ICON = "folder"
 internal const val NO_PROFILE_ICON = "none"
 
 internal fun profileIcon(key: String): ImageVector =
-    if (key == NO_PROFILE_ICON) Icons.Default.FolderOff
-    else PROFILE_ICONS.firstOrNull { it.key == key }?.vector ?: Icons.Default.Person
+    if (key == NO_PROFILE_ICON) Icons.Rounded.FolderOff
+    else PROFILE_ICONS.firstOrNull { it.key == key }?.vector ?: Icons.Rounded.Person
 
 /** A delay's short name ("After 5 minutes"), from the app's strings. */
 @get:StringRes
@@ -189,17 +204,28 @@ private val LockTimeoutMode.explanation: Int?
     }
 
 @Composable
-internal fun ProfileBadge(iconKey: String, size: Dp = 48.dp, active: Boolean = true) {
+internal fun ProfileBadge(iconKey: String, size: Dp = 48.dp, active: Boolean = true, onContainer: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    val container = when {
+        !active -> colors.surfaceContainerHighest
+        onContainer -> colors.primary
+        else -> colors.primaryContainer
+    }
+    val tint = when {
+        !active -> colors.onSurfaceVariant
+        onContainer -> colors.onPrimary
+        else -> colors.onPrimaryContainer
+    }
     Surface(
-        shape = CircleShape,
-        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = if (active && onContainer) RoundedCornerShape(18.dp) else CircleShape,
+        color = container,
         modifier = Modifier.size(size)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = profileIcon(iconKey),
                 contentDescription = null,
-                tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = tint,
                 modifier = Modifier.size(size * 0.5f)
             )
         }
@@ -229,6 +255,7 @@ internal fun AppIcon(app: AppItem, size: Dp = 40.dp) {
 }
 
 /** Title block at the top of every sheet. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SheetTitle(title: String, subtitle: String? = null, action: @Composable (() -> Unit)? = null) {
     Row(
@@ -238,7 +265,7 @@ private fun SheetTitle(title: String, subtitle: String? = null, action: @Composa
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+            Text(title, style = MaterialTheme.typography.headlineSmallEmphasized, modifier = Modifier.semantics { heading() })
             if (subtitle != null) {
                 Spacer(Modifier.height(4.dp))
                 Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -272,6 +299,7 @@ internal fun fitProfileName(old: String, new: String): String {
 }
 
 /** The red-letter button of a dialog that deletes or removes: dims like any other when it can't be used. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun DestructiveTextButton(
     text: String,
@@ -282,6 +310,7 @@ internal fun DestructiveTextButton(
 ) {
     TextButton(
         onClick = onClick,
+        shapes = ButtonDefaults.shapes(),
         enabled = enabled,
         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
         contentPadding = contentPadding,
@@ -300,6 +329,7 @@ internal fun profileDetailsCanSave(existing: SecurityProfile?, name: String, ico
 }
 
 /** Create a profile, or rename / re-icon / delete an existing one. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ProfileDetailsDialog(
     existing: SecurityProfile?,
@@ -318,7 +348,7 @@ internal fun ProfileDetailsDialog(
     // it is, its icon as likely to be what's changed as its name.
     LaunchedEffect(Unit) {
         if (existing == null) {
-            runCatching { nameFocus.requestFocus() }
+            bestEffort { nameFocus.requestFocus() }
             keyboard?.show()
         }
     }
@@ -329,7 +359,7 @@ internal fun ProfileDetailsDialog(
             icon = { Icon(profileIcon(existing.iconKey), contentDescription = null) },
             title = { PassphraseDialogTitle(stringResource(R.string.profile_delete_title, existing.name)) },
             confirmButton = { DestructiveTextButton(stringResource(R.string.common_delete), onClick = { confirmDelete = false; onDelete() }) },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.prompt_cancel)) } }
+            dismissButton = { TextButton(onClick = { confirmDelete = false }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } }
         ) {
             // An empty profile unlocks nothing: said so, not "its apps".
             Text(stringResource(if (existing.packages.isEmpty()) R.string.profile_delete_text_empty else R.string.profile_delete_text))
@@ -342,11 +372,11 @@ internal fun ProfileDetailsDialog(
         icon = { Icon(profileIcon(iconKey), contentDescription = null) },
         title = { PassphraseDialogTitle(stringResource(if (existing == null) R.string.profile_new else R.string.profile_edit)) },
         confirmButton = {
-            TextButton(onClick = { if (canSave) onSave(name.trim(), iconKey) }, enabled = canSave) {
+            TextButton(onClick = { if (canSave) onSave(name.trim(), iconKey) }, enabled = canSave, shapes = ButtonDefaults.shapes()) {
                 Text(stringResource(if (existing == null) R.string.profile_create else R.string.profile_save))
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.prompt_cancel)) } },
+        dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } },
         // With the dialog's buttons, at their start: as "Remove passphrase" is in its dialog.
         startButton = if (existing != null && onDelete != null) {
             { DestructiveTextButton(stringResource(R.string.profile_delete_profile), onClick = { confirmDelete = true }) }
@@ -376,8 +406,8 @@ internal fun ProfileDetailsDialog(
                 }
             },
             singleLine = true,
-            // A pill, as every other field in the app (the passphrase's, the backup's, search).
-            shape = CircleShape,
+            // Rounded rectangle (16dp) so the floating label notch sits cleanly on a flat top edge.
+            shape = MaterialTheme.shapes.large,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Done),
             // Done saves where Save would; otherwise it only puts the keyboard away.
             keyboardActions = KeyboardActions(onDone = { if (canSave) onSave(name.trim(), iconKey) else keyboard?.hide() }),
@@ -387,26 +417,28 @@ internal fun ProfileDetailsDialog(
                 .keepInViewWhileFocused()
         )
         DialogGap(DialogSpacing.Part)
-        Text(stringResource(R.string.profile_icon), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(stringResource(R.string.profile_icon), style = MaterialTheme.typography.labelLargeEmphasized, color = MaterialTheme.colorScheme.onSurfaceVariant)
         DialogGap(DialogSpacing.Label)
         // Three even rows of three, centred: the same space on either side however wide the dialog.
-        // (Rows of their own, not a flowing row: three 48-dp circles always fit a dialog's width.)
+        // (Rows of their own, not a flowing row: three 48-dp choices always fit a dialog's width.)
+        val iconRows = remember { PROFILE_ICONS.chunked(3) }
         Column(
             modifier = Modifier.fillMaxWidth().selectableGroup(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            PROFILE_ICONS.chunked(3).forEach { row ->
+            iconRows.forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     row.forEach { choice ->
                         val selected = choice.key == iconKey
+                        val choiceShape = if (selected) RoundedCornerShape(16.dp) else CircleShape
                         // A radio button to TalkBack: it hears the icon's name and which one is chosen.
                         Surface(
-                            shape = CircleShape,
+                            shape = choiceShape,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
                             modifier = Modifier
                                 .size(48.dp)
-                                .clip(CircleShape)
+                                .clip(choiceShape)
                                 .selectable(selected = selected, role = Role.RadioButton) { iconKey = choice.key }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -439,7 +471,7 @@ internal fun RelockSheet(
     settingsDefault: LockTimeoutMode? = null
 ) {
     // Open all the way at once: every choice in sight, none under the navigation bar.
-    BioKeySheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    BioKeySheet(onDismissRequest = onDismiss, sheetState = rememberExpandedSheetState()) {
         ProtectDialogWindow()
         Column(
             modifier = Modifier
@@ -454,6 +486,7 @@ internal fun RelockSheet(
             // One set of choices for screen readers, not radio buttons each on their own.
             Group(count = modes.size, modifier = Modifier.selectableGroup()) { i ->
                 val mode = modes[i]
+                val chosen = mode == current
                 GroupRow(
                     index = i,
                     count = modes.size,
@@ -461,14 +494,17 @@ internal fun RelockSheet(
                     title = stringResource(mode?.shortLabelRes ?: R.string.profile_same_as_settings),
                     // Each choice with an icon, as the pause sheet's are.
                     icon = relockIcon(mode),
+                    iconTint = if (chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                    iconContainer = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
                     subtitle = if (mode != null) mode.explanation?.let { stringResource(it) } else stringResource(
                         R.string.profile_follows_default,
                         // settingsDefault is set whenever this row (mode null) is offered.
                         settingsDefault?.let { stringResource(it.shortLabelRes) }.toString()
                     ),
-                    interaction = Modifier.selectable(selected = mode == current, role = Role.RadioButton) { onSelect(mode) }
+                    selected = chosen,
+                    onClick = { onSelect(mode) }
                 ) {
-                    RadioButton(selected = mode == current, onClick = null)
+                    RadioButton(selected = chosen, onClick = null)
                 }
             }
         }
@@ -477,11 +513,11 @@ internal fun RelockSheet(
 
 /** A re-lock choice's icon: at once, after a while, with the screen, or as Settings has it (null). */
 internal fun relockIcon(mode: LockTimeoutMode?): ImageVector = when (mode) {
-    null -> Icons.Default.Settings
-    LockTimeoutMode.IMMEDIATE -> Icons.Default.Lock
-    LockTimeoutMode.ON_SCREEN_OFF -> Icons.Default.ScreenLockPortrait
-    LockTimeoutMode.GRACE_30_SECONDS, LockTimeoutMode.GRACE_1_MINUTE -> Icons.Default.Timer
-    LockTimeoutMode.GRACE_5_MINUTES, LockTimeoutMode.GRACE_15_MINUTES -> Icons.Default.Schedule
+    null -> Icons.Rounded.Settings
+    LockTimeoutMode.IMMEDIATE -> Icons.Rounded.Lock
+    LockTimeoutMode.ON_SCREEN_OFF -> Icons.Rounded.ScreenLockPortrait
+    LockTimeoutMode.GRACE_30_SECONDS, LockTimeoutMode.GRACE_1_MINUTE -> Icons.Rounded.Timer
+    LockTimeoutMode.GRACE_5_MINUTES, LockTimeoutMode.GRACE_15_MINUTES -> Icons.Rounded.Schedule
 }
 
 /**
@@ -490,7 +526,7 @@ internal fun relockIcon(mode: LockTimeoutMode?): ImageVector = when (mode) {
  * [isHomeScreen]: a home screen BioKey never covers. Its lock can only be turned off, and it
  * isn't offered a profile (choosing one switches the lock on); one it's already in can be left.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun AppOptionsSheet(
     app: AppItem,
@@ -505,15 +541,29 @@ internal fun AppOptionsSheet(
     onNewProfile: () -> Unit,
     onDismiss: () -> Unit,
     /** Opens what locking this app does ([LockExplainSheet]), locked or not (not for a home screen). */
-    onExplain: (() -> Unit)? = null
+    onExplain: (() -> Unit)? = null,
+    /** Android's built-in App lock also locks this app. */
+    alsoLockedByAndroid: Boolean = false,
+    /** Opens Android's App lock settings when available (Android 17 QPR3 / Android 18+). */
+    onOpenAndroidAppLock: (() -> Unit)? = null
 ) {
     // Open all the way at once: dragged open from half-way, a sheet about as tall as the screen
     // (an app in no profile) can stay mid-settle, its rows' taps taken to stop it.
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberExpandedSheetState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // How a locked app opens, as BioKey is set now: read once as the sheet opens.
-    val opensWith = remember { LockExplainer.opensWith(context) }
+    val res = LocalResources.current
+    // How a locked app opens, seeded from cached state (zero IPC on sheet open) and refreshed off-thread.
+    val initialOpensWith = remember(context, res) {
+        val only = runCatching { SecurityVault.getInstance(context).isBiometricOnly() }.getOrDefault(false)
+        val passphrase = only && OwnerPassphrase.isSetFlow.value
+        val strong = SecurityEngine.lastKnownStrongBiometric() ?: false
+        res.getString(R.string.explain_opens, res.getString(UnlockMethods.asksForRes(only, passphrase, strong)))
+    }
+    var opensWith by remember(context, res) { mutableStateOf(initialOpensWith) }
+    LaunchedEffect(context) {
+        opensWith = withContext(Dispatchers.IO) { LockExplainer.opensWith(context) }
+    }
     BioKeySheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         ProtectDialogWindow()
         // The lock switch's "unlocked · Undo" comes up while the sheet stays open: shown here,
@@ -533,9 +583,10 @@ internal fun AppOptionsSheet(
                         // The app the sheet is about: its whole name, wrapped where it's long or the text large.
                         Text(
                             app.label,
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.headlineSmallEmphasized,
                             maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() }
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -556,50 +607,81 @@ internal fun AppOptionsSheet(
                     val locked = isLocked && offProfile == null
                     // What a lock does and doesn't cover: before locking it as much as after.
                     val explain = onExplain?.takeIf { !isHomeScreen }
-                    val rows = if (explain != null) 2 else 1
-                    Group(count = rows) { row ->
-                        if (row == 1 && explain != null) {
-                            GroupRow(
-                                index = 1,
-                                count = rows,
-                                title = stringResource(R.string.explain_row_title),
-                                subtitle = stringResource(R.string.explain_row_text),
-                                icon = Icons.Default.Info,
-                                // In place of this sheet, not over it: one sheet, one scrim. This
-                                // one slides away first, then the explanation comes up.
-                                onClick = {
-                                    scope.launch { sheetState.hide() }.invokeOnCompletion {
-                                        explain()
-                                        onDismiss()
+                    val androidLockAction = onOpenAndroidAppLock?.takeIf { alsoLockedByAndroid }
+                    val rowKinds = buildList {
+                        add(0) // Lock switch
+                        if (explain != null) add(1)
+                        if (androidLockAction != null) add(2)
+                    }
+                    Group(count = rowKinds.size) { row ->
+                        when (rowKinds[row]) {
+                            1 -> {
+                                GroupRow(
+                                    index = row,
+                                    count = rowKinds.size,
+                                    title = stringResource(R.string.explain_row_title),
+                                    subtitle = stringResource(R.string.explain_row_text),
+                                    icon = Icons.Rounded.Info,
+                                    // In place of this sheet, not over it: one sheet, one scrim. This
+                                    // one slides away first, then the explanation comes up.
+                                    onClick = {
+                                        scope.launch { sheetState.hide() }.invokeOnCompletion { cause ->
+                                            if (cause == null) {
+                                                explain?.invoke()
+                                                onDismiss()
+                                            }
+                                        }
+                                    },
+                                    // It opens a sheet, as the rows with a chevron in BioKey's settings open theirs.
+                                    trailing = {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                },
-                                // It opens a sheet, as the rows with a chevron in BioKey's settings open theirs.
-                                trailing = {
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                )
+                            }
+                            2 -> {
+                                GroupRow(
+                                    index = row,
+                                    count = rowKinds.size,
+                                    title = stringResource(R.string.home_row_also_locked_by_android),
+                                    subtitle = stringResource(R.string.profile_also_locked_by_android_summary),
+                                    icon = Icons.Rounded.PhonelinkLock,
+                                    onClick = {
+                                        onDismiss()
+                                        androidLockAction?.invoke()
+                                    },
+                                    trailing = {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                            }
+                            else -> {
+                                val canChange = offProfile == null && (!isHomeScreen || isLocked)
+                                GroupRow(
+                                    index = row,
+                                    count = rowKinds.size,
+                                    title = stringResource(R.string.profile_lock_app),
+                                    subtitle = when {
+                                        isHomeScreen -> stringResource(R.string.profile_lock_app_home_screen)
+                                        offProfile != null -> stringResource(R.string.profile_lock_app_profile_off, offProfile.name)
+                                        // What it asks for as BioKey is set: never a way in that's refused.
+                                        locked -> opensWith
+                                        else -> stringResource(R.string.profile_lock_app_unlocked)
+                                    },
+                                    icon = if (locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                    interaction = Modifier.toggleable(value = locked, enabled = canChange, role = Role.Switch, onValueChange = onLockedChange)
+                                ) {
+                                    BioKeySwitch(checked = locked, onCheckedChange = null, enabled = canChange, checkedIcon = Icons.Rounded.Lock)
                                 }
-                            )
-                            return@Group
-                        }
-                        val canChange = offProfile == null && (!isHomeScreen || isLocked)
-                        GroupRow(
-                            index = 0,
-                            count = rows,
-                            title = stringResource(R.string.profile_lock_app),
-                            subtitle = when {
-                                isHomeScreen -> stringResource(R.string.profile_lock_app_home_screen)
-                                offProfile != null -> stringResource(R.string.profile_lock_app_profile_off, offProfile.name)
-                                // What it asks for as BioKey is set: never a way in that's refused.
-                                locked -> opensWith
-                                else -> stringResource(R.string.profile_lock_app_unlocked)
-                            },
-                            icon = if (locked) Icons.Default.Lock else Icons.Default.LockOpen,
-                            interaction = Modifier.toggleable(value = locked, enabled = canChange, role = Role.Switch, onValueChange = onLockedChange)
-                        ) {
-                            Switch(checked = locked, onCheckedChange = null, enabled = canChange)
+                            }
                         }
                     }
                     if (!isHomeScreen || currentProfile != null) SectionHeader(stringResource(R.string.profile_section))
@@ -610,7 +692,7 @@ internal fun AppOptionsSheet(
                 } else if (currentProfile != null) {
                     // A home screen can't join a profile, only leave the one it's in.
                     item(key = "leave") {
-                        Column {
+                        Column(Modifier.selectableGroup()) {
                             ProfileChoiceRow(
                                 index = 0,
                                 count = 2,
@@ -680,27 +762,31 @@ private fun LazyListScope.profileChoices(
     onNewProfile: () -> Unit
 ) {
     val count = profiles.size + 2
-    item(key = "none") {
-        ProfileChoiceRow(
-            index = 0,
-            count = count,
-            title = stringResource(R.string.profile_no_profile),
-            subtitle = noProfileSubtitle(currentProfile, isLocked, defaultTimeout),
-            iconKey = NO_PROFILE_ICON,
-            selected = currentProfile == null,
-            onClick = { if (currentProfile != null) onRemoveFromProfile() }
-        )
-    }
-    itemsIndexed(profiles, key = { _, p -> p.id }) { i, profile ->
-        ProfileChoiceRow(
-            index = i + 1,
-            count = count,
-            title = profile.name,
-            subtitle = profileSubtitle(profile, defaultTimeout),
-            iconKey = profile.iconKey,
-            selected = currentProfile?.id == profile.id,
-            onClick = { onMoveToProfile(profile.id) }
-        )
+    item(key = "profile_choices") {
+        Column(Modifier.selectableGroup()) {
+            ProfileChoiceRow(
+                index = 0,
+                count = count,
+                title = stringResource(R.string.profile_no_profile),
+                subtitle = noProfileSubtitle(currentProfile, isLocked, defaultTimeout),
+                iconKey = NO_PROFILE_ICON,
+                selected = currentProfile == null,
+                onClick = { if (currentProfile != null) onRemoveFromProfile() }
+            )
+            profiles.forEachIndexed { i, profile ->
+                key(profile.id) {
+                    ProfileChoiceRow(
+                        index = i + 1,
+                        count = count,
+                        title = profile.name,
+                        subtitle = profileSubtitle(profile, defaultTimeout),
+                        iconKey = profile.iconKey,
+                        selected = currentProfile?.id == profile.id,
+                        onClick = { onMoveToProfile(profile.id) }
+                    )
+                }
+            }
+        }
     }
     item {
         Box(Modifier.padding(horizontal = GroupInset).padding(top = GroupGap)) {
@@ -708,7 +794,7 @@ private fun LazyListScope.profileChoices(
                 index = count - 1,
                 count = count,
                 title = stringResource(R.string.profile_new),
-                icon = Icons.Default.Add,
+                icon = Icons.Rounded.Add,
                 iconTint = MaterialTheme.colorScheme.onPrimary,
                 iconContainer = MaterialTheme.colorScheme.primary,
                 onClick = onNewProfile
@@ -731,8 +817,9 @@ private fun ProfileChoiceRow(index: Int, count: Int, title: String, subtitle: St
             count = count,
             title = title,
             subtitle = subtitle,
-            leading = { ProfileBadge(iconKey, 40.dp, active = selected) },
-            interaction = Modifier.selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            leading = { ProfileBadge(iconKey, 40.dp, active = selected, onContainer = selected) },
+            selected = selected,
+            onClick = onClick
         ) {
             RadioButton(selected = selected, onClick = null)
         }
@@ -743,7 +830,7 @@ private fun ProfileChoiceRow(index: Int, count: Int, title: String, subtitle: St
  * Multi-select picker for adding apps to [profile]: a full-screen page, as Material suggests for
  * a long list with search (and a bottom sheet fights a long list over the overscroll at its end).
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun AddAppsScreen(
     profile: SecurityProfile,
@@ -764,11 +851,16 @@ internal fun AddAppsScreen(
     val outside = remember(installedApps, profiles, homeScreens) {
         installedApps.filter { app -> profileOfApp(app.packageName) == null && app.packageName !in homeScreens }
     }
-    val candidates = remember(outside, query) {
-        outside.filter { query.isBlank() || it.label.contains(query.trim(), ignoreCase = true) }
+    val trimmedQuery = query.trim()
+    val queryLower = trimmedQuery.lowercase()
+    val candidates = remember(outside, queryLower) {
+        if (queryLower.isEmpty()) outside else outside.filter { queryLower in it.labelLower }
     }
     // An app ticked here that joined another profile meanwhile stays where it is.
-    val chosen = remember(outside, selected) { selected.filterTo(HashSet()) { pkg -> outside.any { it.packageName == pkg } } }
+    val outsidePackages = remember(outside) { outside.mapTo(HashSet(outside.size)) { it.packageName } }
+    val chosen = remember(outsidePackages, selected) {
+        if (selected.isEmpty()) emptySet() else selected.filterTo(HashSet()) { it in outsidePackages }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -785,13 +877,23 @@ internal fun AddAppsScreen(
                     .rejectObscuredTouches()
             ) {
                 TopAppBar(
-                    title = { Text(stringResource(R.string.profile_add_to, profile.name), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    title = {
+                        Text(
+                            stringResource(R.string.profile_add_to, profile.name),
+                            style = MaterialTheme.typography.titleLargeEmphasized,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     navigationIcon = {
-                        IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = stringResource(R.string.common_close)) }
+                        IconButton(onClick = onDismiss, shapes = IconButtonDefaults.shapes()) {
+                            Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.common_close))
+                        }
                     },
                     actions = {
                         Button(
                             onClick = { onAdd(chosen) },
+                            shapes = ButtonDefaults.shapes(),
                             enabled = chosen.isNotEmpty(),
                             // Its end on the page's margin, as the list's and the search's: the
                             // bar's actions already stand 4 dp in from the edge.
@@ -815,17 +917,17 @@ internal fun AddAppsScreen(
                     verticalArrangement = Arrangement.spacedBy(GroupGap)
                 ) {
                     if (candidates.isEmpty()) {
-                        item(key = "none") {
+                        item(key = "none", contentType = "add_app_empty") {
                             Text(
-                                text = if (query.isBlank()) stringResource(R.string.profile_add_none, profile.name)
-                                else stringResource(R.string.profile_add_no_match, query.trim()),
+                                text = if (trimmedQuery.isEmpty()) stringResource(R.string.profile_add_none, profile.name)
+                                else stringResource(R.string.profile_add_no_match, trimmedQuery),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(16.dp)
                             )
                         }
                     }
-                    itemsIndexed(candidates, key = { _, app -> app.packageName }) { i, app ->
+                    itemsIndexed(candidates, key = { _, app -> app.packageName }, contentType = { _, _ -> "add_app_row" }) { i, app ->
                         val checked = app.packageName in selected
                         GroupRow(
                             index = i,
@@ -834,9 +936,11 @@ internal fun AddAppsScreen(
                             // Only what differs is said: most aren't locked yet, and none is in a profile.
                             subtitle = if (app.packageName in lockedApps) stringResource(R.string.profile_locked) else null,
                             leading = { AppIcon(app) },
-                            interaction = Modifier.toggleable(value = checked, role = Role.Checkbox) {
+                            checked = checked,
+                            onCheckedChange = {
                                 selected = if (it) selected + app.packageName else selected - app.packageName
-                            }
+                            },
+                            tintWhenSelected = true
                         ) {
                             Checkbox(checked = checked, onCheckedChange = null)
                         }
@@ -868,9 +972,11 @@ internal fun EdgeToEdgeDialogBars() {
  * keyboard's input never passes through BioKey's own touch handling, so a long search would
  * otherwise hit the idle lock.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun SearchPill(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
     val searchApps = stringResource(R.string.profile_search_apps)
+    val clearSearch = stringResource(R.string.card_clear)
     TextField(
         value = query,
         onValueChange = {
@@ -878,9 +984,13 @@ internal fun SearchPill(query: String, onChange: (String) -> Unit, modifier: Mod
             onChange(it)
         },
         placeholder = { Text(searchApps) },
-        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(24.dp.scaledWithText())) },
+        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(24.dp.scaledWithText())) },
         trailingIcon = if (query.isNotEmpty()) {
-            { TextButton(onClick = { onChange("") }) { Text(stringResource(R.string.card_clear)) } }
+            {
+                IconButton(onClick = { onChange("") }, shapes = IconButtonDefaults.shapes()) {
+                    Icon(Icons.Rounded.Close, contentDescription = clearSearch)
+                }
+            }
         } else null,
         singleLine = true,
         shape = CircleShape,

@@ -10,11 +10,11 @@ import android.provider.MediaStore
 import android.view.inputmethod.InputMethodManager
 import androidx.annotation.VisibleForTesting
 import com.android.BioKey.BioKeyApplication
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.EngineTrace
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.feature.main.MainActivity
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -154,7 +154,7 @@ object ForegroundRules {
     )
 
     /** Lists read from the system are refreshed here, never on an engine's event path. */
-    private val refresher = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-system-lists").apply { isDaemon = true } }
+    private val refresher = BioKeyExecutors.singleLane("biokey-system-lists")
 
     /**
      * A list read from the system. Read on first use, so it is never empty; after that it is read
@@ -367,6 +367,7 @@ object ForegroundRules {
         keyboards.reset()
         keyguardApps.reset()
         sources.clear()
+        systemSources.clear()
     }
 
     /**
@@ -404,8 +405,53 @@ object ForegroundRules {
      * going there is leaving the app.
      */
     fun isHopTarget(context: Context, pkg: String, activityClass: String?): Boolean =
-        (pkg == context.packageName && activityClass != MainActivity::class.java.name) || pkg in SYSTEM_OVERLAYS ||
+        (pkg == context.packageName && activityClass != MainActivity::class.java.name) || isSystemOverlay(context, pkg) ||
             isHopHelper(context, pkg, activityClass)
+
+    /**
+     * Whether [pkg] is a verified floating system overlay (part of the phone's system image, or
+     * store-verified for Digital Wellbeing). Prevents sideloaded APKs from squatting unclaimed
+     * package names in [SYSTEM_OVERLAYS].
+     */
+    fun isSystemOverlay(context: Context, pkg: String): Boolean {
+        if (pkg == "android") return true
+        if (pkg !in SYSTEM_OVERLAYS) return false
+        return if (pkg == "com.google.android.apps.wellbeing") isWhoItSays(context, pkg) else isSystemPackage(context, pkg)
+    }
+
+    /**
+     * Whether [pkg] is verified as part of the phone's system image ([cameWithThePhone]), cached
+     * by [BioKeyApplication.packageChangeVersion]. Fails closed (false) if absent or sideloaded.
+     */
+    fun isSystemPackage(context: Context, pkg: String): Boolean {
+        if (pkg == "android") return true
+        val apps = BioKeyApplication.packageChangeVersion.value
+        systemSources[pkg]?.let { cached ->
+            if (cached.forApps == apps && (!cached.crossProfile || SystemClock.elapsedRealtime() - cached.at < SOURCE_MAX_AGE_MS)) {
+                return cached.answer
+            }
+        }
+        val pm = context.packageManager
+        var crossProfile = false
+        val answer = runCatching {
+            val app = try {
+                pm.getApplicationInfo(pkg, 0)
+            } catch (_: PackageManager.NameNotFoundException) {
+                crossProfile = true
+                return@runCatching inAnotherProfile(context, pkg)?.let(::cameWithThePhone) ?: false
+            }
+            cameWithThePhone(app)
+        }.getOrDefault(false)
+        systemSources[pkg] = SourceEntry(answer, if (crossProfile) SystemClock.elapsedRealtime() else 0L, apps, crossProfile)
+        return answer
+    }
+
+    /**
+     * Provenance check for settings/installer/store hosts ([SelfProtectionDetector.HOST_PACKAGES]):
+     * Play Store may be store-verified; every other host must be part of the phone's system image.
+     */
+    internal fun isVerifiedHostProvenance(context: Context, pkg: String): Boolean =
+        if (pkg == "com.android.vending") isWhoItSays(context, pkg) else isSystemPackage(context, pkg)
 
     /** A helper app worth keeping the previous app's session for; [activityClass] spots custom tabs. */
     fun isHopHelper(context: Context, pkg: String, activityClass: String?): Boolean {
@@ -415,6 +461,14 @@ object ForegroundRules {
         return pkg in KNOWN_BROWSERS && (cls.contains("CustomTab", ignoreCase = true) || cls.contains("AuthTab", ignoreCase = true)) &&
             isWhoItSays(context, pkg)
     }
+
+    /**
+     * F-Droid doesn't come with a phone: it is told by the certificate its app is signed with
+     * (SHA-256, from f-droid.org's "Release Channels and Signing Keys").
+     */
+    private val FDROID = setOf("org.fdroid.fdroid", "org.fdroid.basic")
+    private const val FDROID_SIGNER = "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     /**
      * App stores: an app installed by one of them under a well-known name is the app of that name
@@ -433,19 +487,21 @@ object ForegroundRules {
         "com.vivo.appstore"
     ) + FDROID
 
-    /**
-     * F-Droid doesn't come with a phone: it is told by the certificate its app is signed with
-     * (SHA-256, from f-droid.org's "Release Channels and Signing Keys").
-     */
-    private val FDROID get() = setOf("org.fdroid.fdroid", "org.fdroid.basic")
-    private const val FDROID_SIGNER = "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
-
-    /** The helpers and browsers known by name, and the stores: each needs a `<queries>` entry in the manifest, or Android hides it. */
+    /** The helpers, browsers, stores, system overlays, and settings/installer hosts known by name: each needs a `<queries>` entry in the manifest, or Android hides it. */
     @VisibleForTesting
-    internal val namedApps: Set<String> get() = HOP_HELPER_PACKAGES - PasswordManager.VIRTUAL_PACKAGE + KNOWN_BROWSERS + STORES
+    internal val namedApps: Set<String>
+        get() = HOP_HELPER_PACKAGES - PasswordManager.VIRTUAL_PACKAGE + KNOWN_BROWSERS + STORES +
+            (SYSTEM_OVERLAYS - "android") + SelfProtectionDetector.hostPackages
 
-    /** What [isWhoItSays] found for each package, when ([SOURCE_MAX_AGE_MS]) and for which apps installed ([BioKeyApplication.packageChangeVersion]). */
-    private val sources = java.util.concurrent.ConcurrentHashMap<String, Triple<Boolean, Long, Int>>()
+    private class SourceEntry(val answer: Boolean, val at: Long, val forApps: Int, val crossProfile: Boolean)
+
+    /**
+     * What [isWhoItSays] found for each package, keyed by [BioKeyApplication.packageChangeVersion].
+     * Personal-profile installs stay valid until a package change broadcast arrives; cross-profile
+     * lookups (where personal broadcasts don't fire) expire after [SOURCE_MAX_AGE_MS].
+     */
+    private val sources = java.util.concurrent.ConcurrentHashMap<String, SourceEntry>()
+    private val systemSources = java.util.concurrent.ConcurrentHashMap<String, SourceEntry>()
     private const val SOURCE_MAX_AGE_MS = 5 * 60_000L
 
     /**
@@ -454,21 +510,29 @@ object ForegroundRules {
      * have taken the name of an authenticator or a browser that isn't on the phone, to be counted
      * a helper and keep a locked app unlocked behind it. So could one installed only in another
      * profile (a work profile, Private Space), where who installed it can't be asked from here:
-     * there it counts only if it is part of the phone. A name that isn't installed anywhere has
-     * nothing to distrust (and nothing that could come to the front); Google Password Manager's
-     * own screens have a name that is no app at all.
+     * there it counts only if it is part of the phone. A name that isn't visible in this user or
+     * its visible profiles fails closed, because Android 15+ Private Space and hidden OEM clone
+     * profiles omit their apps from LauncherApps.getProfiles(); Google Password Manager's own
+     * screens have a virtual name that is no app at all.
      */
     private fun isWhoItSays(context: Context, pkg: String): Boolean {
         if (pkg == PasswordManager.VIRTUAL_PACKAGE) return true
-        val now = android.os.SystemClock.elapsedRealtime()
         val apps = BioKeyApplication.packageChangeVersion.value
-        sources[pkg]?.let { (answer, at, forApps) -> if (now - at < SOURCE_MAX_AGE_MS && forApps == apps) return answer }
+        sources[pkg]?.let { cached ->
+            if (cached.forApps == apps && (!cached.crossProfile || SystemClock.elapsedRealtime() - cached.at < SOURCE_MAX_AGE_MS)) {
+                return cached.answer
+            }
+        }
         val pm = context.packageManager
+        var crossProfile = false
         val answer = runCatching {
             val app = try {
                 pm.getApplicationInfo(pkg, 0)
             } catch (_: PackageManager.NameNotFoundException) {
-                return@runCatching inAnotherProfile(context, pkg)?.let(::cameWithThePhone) ?: true
+                crossProfile = true
+                // Fail closed when unseen: a sideloaded app in Android 15+ Private Space or a
+                // hidden OEM clone profile is omitted from LauncherApps.getProfiles().
+                return@runCatching inAnotherProfile(context, pkg)?.let(::cameWithThePhone) ?: false
             }
             if (cameWithThePhone(app)) return@runCatching true
             val source = pm.getInstallSourceInfo(pkg)
@@ -477,7 +541,7 @@ object ForegroundRules {
             val installer = source.installingPackageName ?: return@runCatching false
             installer in STORES && isTheStore(pm, installer)
         }.getOrDefault(false)
-        sources[pkg] = Triple(answer, now, apps)
+        sources[pkg] = SourceEntry(answer, if (crossProfile) SystemClock.elapsedRealtime() else 0L, apps, crossProfile)
         return answer
     }
 
@@ -500,6 +564,16 @@ object ForegroundRules {
         if (store !in FDROID) return@runCatching false
         val signers = pm.getPackageInfo(store, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners.orEmpty()
         val sha = java.security.MessageDigest.getInstance("SHA-256")
-        signers.isNotEmpty() && signers.all { cert -> sha.digest(cert.toByteArray()).joinToString("") { "%02x".format(it) } == FDROID_SIGNER }
+        signers.isNotEmpty() && signers.all { cert -> toHexLower(sha.digest(cert.toByteArray())) == FDROID_SIGNER }
     }.getOrDefault(false)
+
+    private fun toHexLower(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
 }

@@ -3,7 +3,7 @@ package com.android.BioKey
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -52,7 +52,7 @@ class ProfilePickingTest {
         // The header's decorative loops hold still with animations off, so the screen can settle.
         android.provider.Settings.Global.putFloat(context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
         InstalledAppsCache.apps = listOf("Chase", "Signal", "Venmo", "Wallet").map { AppItem(pkg(it), it, AppCategory.GENERAL) }
-        InstalledAppsCache.version = 0
+        InstalledAppsCache.version = BioKeyApplication.packageChangeVersion.value
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().clear().commit()
         SecurityVault.resetForTests()

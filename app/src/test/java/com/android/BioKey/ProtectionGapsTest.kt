@@ -41,6 +41,7 @@ class ProtectionGapsTest {
 
     @Before
     fun reset() {
+        BioKeyApplication.awaitInitForTests()
         context.getSharedPreferences("biokey_protection_gaps", Context.MODE_PRIVATE).edit().clear().commit()
         ProtectionGaps.resetForTests()
         ProtectionGaps.clock = { now }

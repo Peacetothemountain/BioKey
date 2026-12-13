@@ -3,7 +3,7 @@ package com.android.BioKey.feature.main
 import android.app.Application
 import android.content.Context
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.rounded.Delete
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +19,8 @@ import com.android.BioKey.core.security.UnlockMethods
 import com.android.BioKey.ui.theme.BioKeyMessages
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -84,29 +86,44 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
      * when paused.
      */
     fun refresh(): Job = viewModelScope.launch {
-        launch(Dispatchers.IO) {
-            val prefs = homePrefs(app)
-            val dismissed = prefs.getBoolean(KEY_LOCK_SETTINGS_DISMISSED, false).also { lastLockSettingsDismissed = it }
-            val autoSorted = prefs.getInt(KEY_AUTO_SORT_NOTE, 0).also { lastAutoSortLocked = it }
-            _state.update { it.copy(lockSettingsDismissed = dismissed, autoSortLocked = autoSorted) }
-            val stopped = ProtectionAlerts.remindersStopped(app).also { lastRemindersStopped = it }
-            _state.update { it.copy(remindersStopped = stopped) }
-        }
-        launch(Dispatchers.IO) {
-            val strong = UnlockAttempts.hasStrongBiometric(app)
-            _state.update { it.copy(hasStrongBiometric = strong) }
-            val muted = UnlockAttempts.channelMuted(app).also { lastAlertsMuted = it }
-            _state.update { it.copy(alertsMuted = muted) }
-            // Past their 7 days, gone from the disk too.
-            UnlockAttempts.prune(app)
-            ProtectionGaps.prune(app)
-        }
-        launch(Dispatchers.IO) {
-            // The screen lock gone (or back) since: recorded, and home's card follows.
-            ScreenLockWatch.check(app)
-            val canAdd = UnlockMethods.canAddStrongBiometric(app)
-            val dismissed = ScreenLockWatch.addBiometricDismissed(app)
-            _state.update { it.copy(canAddBiometric = canAdd, addBiometricDismissed = dismissed) }
+        coroutineScope {
+            val prefsTask = async(Dispatchers.IO) {
+                val prefs = homePrefs(app)
+                val dismissed = prefs.getBoolean(KEY_LOCK_SETTINGS_DISMISSED, false).also { lastLockSettingsDismissed = it }
+                val autoSorted = prefs.getInt(KEY_AUTO_SORT_NOTE, 0).also { lastAutoSortLocked = it }
+                val stopped = ProtectionAlerts.remindersStopped(app).also { lastRemindersStopped = it }
+                Triple(dismissed, autoSorted, stopped)
+            }
+            val securityTask = async(Dispatchers.IO) {
+                val strong = UnlockAttempts.hasStrongBiometric(app)
+                val muted = UnlockAttempts.channelMuted(app).also { lastAlertsMuted = it }
+                // Past their 7 days, gone from the disk too.
+                UnlockAttempts.prune(app)
+                ProtectionGaps.prune(app)
+                strong to muted
+            }
+            val lockWatchTask = async(Dispatchers.IO) {
+                // The screen lock gone (or back) since: recorded, and home's card follows.
+                ScreenLockWatch.check(app)
+                val canAdd = UnlockMethods.canAddStrongBiometric(app)
+                val dismissed = ScreenLockWatch.addBiometricDismissed(app)
+                canAdd to dismissed
+            }
+            val (lockSettingsDismissed, autoSorted, remindersStopped) = prefsTask.await()
+            val (strong, muted) = securityTask.await()
+            val (canAdd, addBiometricDismissed) = lockWatchTask.await()
+            // Single atomic emission avoids 5 cascading home-screen recompositions on every resume.
+            _state.update {
+                it.copy(
+                    lockSettingsDismissed = lockSettingsDismissed,
+                    autoSortLocked = autoSorted,
+                    remindersStopped = remindersStopped,
+                    hasStrongBiometric = strong,
+                    alertsMuted = muted,
+                    canAddBiometric = canAdd,
+                    addBiometricDismissed = addBiometricDismissed
+                )
+            }
         }
     }
 
@@ -265,7 +282,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
             // Said only when something went.
             if (oldAttempts.isNotEmpty() || oldGaps.isNotEmpty()) {
-                BioKeyMessages.show(app.getString(R.string.home_cleared), Icons.Default.Delete, actionLabel = app.getString(R.string.common_undo)) {
+                BioKeyMessages.show(app.getString(R.string.home_cleared), Icons.Rounded.Delete, actionLabel = app.getString(R.string.common_undo)) {
                     UnlockAttempts.restore(app, oldAttempts)
                     ProtectionGaps.restore(app, oldGaps)
                 }

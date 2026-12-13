@@ -19,6 +19,7 @@ compatibility mode is chosen), which the owner's phone mustn't have done to it.
 """
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -95,6 +96,7 @@ def main():
 
     hz = int(sh("getconf CLK_TCK", check=False) or 100)
     before = sh("settings get secure enabled_accessibility_services", check=False)
+    before_enabled = sh("settings get secure accessibility_enabled", check=False)
     results = {}
     try:
         for name, accessibility in (("accessibility", True), ("compatibility", False)):
@@ -114,12 +116,17 @@ def main():
             screen_on()
             results[name] = r
     finally:
-        # As it was: the accessibility service on or off.
+        # As it was: both enabled services and the master accessibility switch.
         if before and before != "null":
-            sh(f"settings put secure enabled_accessibility_services {shlex.quote(before)}; settings put secure accessibility_enabled 1")
+            enabled = before_enabled if before_enabled in ("0", "1") else "1"
+            sh(f"settings put secure enabled_accessibility_services {shlex.quote(before)}; "
+               f"settings put secure accessibility_enabled {enabled}")
         else:
             engine(False)
     if args.json:
+        parent = os.path.dirname(os.path.abspath(args.json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"device": sh("getprop ro.product.model"), "seconds": args.seconds, "ms_cpu_per_minute": results}, f, indent=2)
         print(f"Written to {args.json}")

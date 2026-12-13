@@ -8,12 +8,12 @@ import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.security.FrontApp
 import com.android.BioKey.feature.lock.ForegroundRules
 import com.android.BioKey.feature.lock.UsageWatchService
 import com.android.BioKey.feature.main.MainActivity
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
 
 /**
  * Quick Settings "Lock this app": locks the app the shade was pulled down over, without opening
@@ -26,72 +26,108 @@ import java.util.concurrent.Executors
  */
 class LockThisAppTileService : TileService() {
 
-    private companion object {
-        /** Where the app in front is asked for ([appInFront]). */
-        val lookups: Executor = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-lock-app-tile").apply { isDaemon = true } }
+    companion object {
+        /** How long the tile stays lit after a tap, matching [LockAllTileService.FlashMillis]. */
+        internal const val FlashMillis = 2_000L
+
+        /** Where the app in front and its PackageManager metadata are resolved off the main thread. */
+        private val lookups: Executor = BioKeyExecutors.housekeeping
     }
 
     private val main = Handler(Looper.getMainLooper())
-    /** The showing of the tile a name is being looked up for: an answer for an earlier one is dropped. */
+    /** Generation counter for in-flight lookups and tap feedback so stale results never overwrite newer ones. */
     private var shown = 0
+    /** Cached resting subtitle for the current shade session (never populated over the lock screen). */
+    private var restingSubtitle: String? = null
+
+    private val endFlash = Runnable {
+        render(subtitle = if (isLocked) null else restingSubtitle, done = false)
+    }
 
     override fun onStartListening() {
         super.onStartListening()
+        main.removeCallbacks(endFlash)
         val showing = ++shown
+        restingSubtitle = null
         render(subtitle = null)
         // Over the phone's lock screen it names no app: nothing to look up.
-        if (!isLocked) appInFront { app -> if (showing == shown) render(subtitle = null, app = app) }
+        if (!isLocked) {
+            val app = applicationContext
+            lookups.execute {
+                val pkg = runCatching { UsageWatchService.appInFrontForTile(app) }.getOrNull()
+                val label = pkg?.takeIf { canLock(app, it) }?.let { FrontApp.label(app, it) }
+                main.post {
+                    if (showing == shown && !isLocked) {
+                        restingSubtitle = label
+                        render(subtitle = label)
+                    }
+                }
+            }
+        }
     }
 
     override fun onStopListening() {
         shown++
+        main.removeCallbacks(endFlash)
         super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        shown++
+        main.removeCallbacks(endFlash)
+        super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
         // Over the locked keyguard, require device unlock before mutating vault locks.
+        // Allocate the action generation inside performLock() (after unlockAndRun returns),
+        // because keyguard unlock triggers onStopListening/onStartListening which bump [shown].
         if (isLocked) {
-            unlockAndRun { appInFront(::lock) }
+            unlockAndRun { performLock() }
         } else {
-            appInFront(::lock)
+            performLock()
         }
     }
 
     /**
-     * The app in front ([UsageWatchService.appInFrontForTile]), then [then] on the main thread.
-     * Asked off it: with compatibility mode reading nothing, that is a look through Android's
-     * usage events, which can take a while.
+     * Resolves the foreground app, applies [FrontApp.lock], and formats its label off the main
+     * thread (avoiding PackageManager and UsageStats IPCs on UI threads), then updates the tile
+     * on the main thread and clears the active flash after [FlashMillis].
      */
-    private fun appInFront(then: (String?) -> Unit) {
+    private fun performLock() {
+        val action = ++shown
+        main.removeCallbacks(endFlash)
         val app = applicationContext
         lookups.execute {
             val pkg = runCatching { UsageWatchService.appInFrontForTile(app) }.getOrNull()
-            main.post { then(pkg) }
-        }
-    }
-
-    private fun lock(app: String?) {
-        val outcome = FrontApp.lock(this, app) { ForegroundRules.isLauncher(this, it, isLocked = { false }) }
-        val named = !isLocked
-        render(
-            subtitle = when (outcome) {
-                FrontApp.Outcome.NotSetUp -> return openBioKey()
-                FrontApp.Outcome.NothingToLock -> getString(R.string.lock_app_tile_nothing)
-                is FrontApp.Outcome.ProfileOff ->
-                    if (named) getString(R.string.lock_app_tile_profile_off, outcome.profileName) else getString(R.string.lock_app_tile_not_locked)
-                is FrontApp.Outcome.Locked -> {
-                    val label = FrontApp.label(this, outcome.pkg)
-                    when {
+            val outcome = FrontApp.lock(app, pkg) { ForegroundRules.isLauncher(app, it, isLocked = { false }) }
+            val lockedLabel = (outcome as? FrontApp.Outcome.Locked)?.let { FrontApp.label(app, it.pkg) }
+            main.post {
+                if (action != shown) return@post
+                if (outcome is FrontApp.Outcome.NotSetUp) {
+                    openBioKey()
+                    return@post
+                }
+                val named = !isLocked
+                val subtitle = when (outcome) {
+                    FrontApp.Outcome.NotSetUp -> return@post
+                    FrontApp.Outcome.NothingToLock -> getString(R.string.lock_app_tile_nothing)
+                    is FrontApp.Outcome.ProfileOff ->
+                        if (named) getString(R.string.lock_app_tile_profile_off, outcome.profileName) else getString(R.string.lock_app_tile_not_locked)
+                    is FrontApp.Outcome.Locked -> when {
                         !outcome.protecting -> getString(R.string.lock_app_tile_not_protecting)
                         outcome.paused -> getString(R.string.lock_app_tile_paused)
-                        named -> getString(R.string.lock_app_tile_locked, label)
+                        named -> getString(R.string.lock_app_tile_locked, lockedLabel ?: outcome.pkg)
                         else -> getString(R.string.lock_app_tile_locked_unnamed)
                     }
                 }
-            },
-            done = outcome is FrontApp.Outcome.Locked
-        )
+                val done = outcome is FrontApp.Outcome.Locked
+                render(subtitle = subtitle, done = done)
+                main.removeCallbacks(endFlash)
+                main.postDelayed(endFlash, FlashMillis)
+            }
+        }
     }
 
     /** Not set up: BioKey opens, to set it up (after the phone's own unlock, from the lock screen). */
@@ -109,19 +145,21 @@ class LockThisAppTileService : TileService() {
     }
 
     /**
-     * An action, not a switch: it rests inactive. Its subtitle says which app a tap locks ([app],
-     * the one in front; not over the lock screen), or, after a tap, what happened ([done]: shown
-     * as active a moment).
+     * An action, not a switch: it rests inactive. Its subtitle says which app a tap locks
+     * (never over the lock screen), or, after a tap, what happened ([done]: shown as active for
+     * [FlashMillis] before resting inactive again).
      */
-    private fun render(subtitle: String?, done: Boolean = false, app: String? = null) {
+    private fun render(subtitle: String?, done: Boolean = false) {
         val tile = qsTile ?: return
         tile.label = getString(R.string.lock_app_tile_label)
         tile.state = if (done) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.subtitle = subtitle ?: app?.takeIf { !isLocked && canLock(it) }?.let { FrontApp.label(this, it) }
+        tile.subtitle = subtitle
         tile.updateTile()
     }
 
     /** Whether a tap could lock [pkg]: an app with a launcher icon, not BioKey or a home screen ([FrontApp.lock] decides). */
-    private fun canLock(pkg: String): Boolean = pkg != packageName && packageManager.getLaunchIntentForPackage(pkg) != null &&
-        !ForegroundRules.isLauncher(this, pkg, isLocked = { false })
+    private fun canLock(app: android.content.Context, pkg: String): Boolean =
+        pkg != app.packageName &&
+            app.packageManager.getLaunchIntentForPackage(pkg) != null &&
+            !ForegroundRules.isLauncher(app, pkg, isLocked = { false })
 }

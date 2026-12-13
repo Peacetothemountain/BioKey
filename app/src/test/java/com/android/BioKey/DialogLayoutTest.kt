@@ -1,6 +1,13 @@
 package com.android.BioKey
 
 import android.content.Context
+import android.graphics.Insets
+import android.view.WindowInsets
+import android.view.WindowManager
+import androidx.activity.ComponentDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
@@ -12,25 +19,29 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isRoot
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.security.ProtectionGaps
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.core.security.TrustedClock
 import com.android.BioKey.core.security.UnlockAttempts
+import com.android.BioKey.feature.main.PassphraseConfirmDialog
+import com.android.BioKey.feature.main.PassphraseConfirmState
 import com.android.BioKey.feature.main.PassphraseEntryDialog
 import com.android.BioKey.feature.main.PassphraseSetting
 import com.android.BioKey.feature.main.ProfileDetailsDialog
@@ -38,6 +49,7 @@ import com.android.BioKey.feature.main.beginRestore
 import com.android.BioKey.feature.main.profileDetailsCanSave
 import com.android.BioKey.ui.theme.BioKeyTheme
 import com.android.BioKey.ui.theme.DialogScrollTag
+import com.android.BioKey.ui.theme.KeyboardSafeDialog
 import com.github.takahirom.roborazzi.captureRoboImage
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -50,6 +62,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 /**
  * The dialogs with a text field ([com.android.BioKey.ui.theme.KeyboardSafeDialog]): the field being
@@ -427,5 +440,102 @@ class DialogLayoutTest {
             ProtectionGaps.resetForTests()
             UnlockAttempts.resetForTests()
         }
+    }
+
+    @Test
+    // Matches the Pixel 11 Pro XL at 375dpi and 0.85x text where a WRAP_CONTENT dialog oscillated
+    // between Android's dialog width and the IME insets.
+    @Config(qualifiers = "w573dp-h1277dp-375dpi")
+    fun dialogUsesFullScreenWindowAndSettlesOnWidePhoneDisplays() {
+        RuntimeEnvironment.setFontScale(0.85f)
+        val state = PassphraseConfirmState().apply { title = "Turn off face or fingerprint only" }
+        rule.setContent {
+            BioKeyTheme {
+                PassphraseConfirmDialog(state, onSubmit = {}, onDismiss = {})
+            }
+        }
+        rule.waitForIdle()
+        val window = ShadowDialog.getLatestDialog().window!!
+        assertEquals(WindowManager.LayoutParams.MATCH_PARENT, window.attributes.width)
+        assertEquals(WindowManager.LayoutParams.MATCH_PARENT, window.attributes.height)
+        val area = scrollArea()
+        val density = rule.density.density
+        val cardWidthDp = area.width / density
+        assertTrue("card width ${cardWidthDp}dp should stay within Material bounds", cardWidthDp in 280f..560f)
+        assertTrue("left margin ${area.left / density}dp should be at least 24dp", area.left / density >= 23.5f)
+    }
+
+    @Test
+    @Config(qualifiers = "w573dp-h1277dp-375dpi")
+    fun dialogStaysAboveKeyboardWithoutResizingItsWindow() {
+        RuntimeEnvironment.setFontScale(0.85f)
+        val state = PassphraseConfirmState().apply { title = "Turn off face or fingerprint only" }
+        rule.setContent {
+            BioKeyTheme {
+                PassphraseConfirmDialog(state, onSubmit = {}, onDismiss = {})
+            }
+        }
+        rule.waitForIdle()
+        val window = ShadowDialog.getLatestDialog().window!!
+        val statusBarPx = 132
+        val imePx = 1004
+        val windowHeightPx = window.decorView.height
+        rule.runOnUiThread {
+            window.decorView.dispatchApplyWindowInsets(
+                WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, statusBarPx, 0, 0))
+                    .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, imePx))
+                    .build()
+            )
+        }
+        rule.waitForIdle()
+        assertEquals(WindowManager.LayoutParams.MATCH_PARENT, window.attributes.width)
+        assertEquals(WindowManager.LayoutParams.MATCH_PARENT, window.attributes.height)
+        val fieldBox = bounds(field(0))
+        val confirmBox = bounds(rule.onNode(hasText(s(R.string.passphrase_confirm_button)) and hasClickAction()))
+        assertTrue("field top ${fieldBox.top} below status bar $statusBarPx", fieldBox.top >= statusBarPx - 1f)
+        assertTrue("confirm bottom ${confirmBox.bottom} above IME top ${windowHeightPx - imePx}", confirmBox.bottom <= windowHeightPx - imePx + 1f)
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xxhdpi")
+    fun tappingOutsideTheDialogDismissesItButTappingInsideDoesNot() {
+        var dismissed = 0
+        rule.setContent {
+            BioKeyTheme {
+                KeyboardSafeDialog(
+                    onDismissRequest = { dismissed++ },
+                    title = { Text("Sample title") },
+                    confirmButton = { TextButton(onClick = {}) { Text("OK") } }
+                ) {
+                    Text("Sample body")
+                }
+            }
+        }
+        rule.waitForIdle()
+        // Tapping non-interactive content inside the card does not dismiss.
+        rule.onNodeWithText("Sample title").performClick()
+        rule.waitForIdle()
+        assertEquals(0, dismissed)
+
+        val dialogRoot = rule.onNode(
+            isRoot() and SemanticsMatcher("dialog root") { node -> node.children.any { it.config.contains(SemanticsProperties.IsDialog) } }
+        )
+        val rootBounds = dialogRoot.fetchSemanticsNode().boundsInRoot
+        // Tapping the dimmed scrim above the card dismisses.
+        dialogRoot.performTouchInput { click(Offset(rootBounds.width / 2f, 8f)) }
+        rule.waitForIdle()
+        assertEquals(1, dismissed)
+
+        // Tapping in the 24dp margin beside the card also dismisses.
+        dialogRoot.performTouchInput { click(Offset(4f, rootBounds.height / 2f)) }
+        rule.waitForIdle()
+        assertEquals(2, dismissed)
+
+        // Back button still dismisses via the dialog's dispatcher.
+        val dialog = ShadowDialog.getLatestDialog() as ComponentDialog
+        rule.runOnUiThread { dialog.onBackPressedDispatcher.onBackPressed() }
+        rule.waitForIdle()
+        assertEquals(3, dismissed)
     }
 }

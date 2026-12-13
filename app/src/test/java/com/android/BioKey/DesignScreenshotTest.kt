@@ -81,7 +81,7 @@ class DesignScreenshotTest {
                 iconSizes.forEach { px -> AppIconCache.put(AppIconCache.key(app, px), icon(label, color.toInt(), px).asImageBitmap()) }
             }
         }.sortedBy { it.label }
-        InstalledAppsCache.version = 0
+        InstalledAppsCache.version = BioKeyApplication.packageChangeVersion.value
         // A vault of its own, whatever an earlier test class left: what's shown mustn't depend on test order.
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", android.content.Context.MODE_PRIVATE).edit().clear().commit()

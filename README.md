@@ -7,7 +7,7 @@ An app lock for Android, modelled on Android 17’s own App lock: the apps you c
 **[Get it on Google Play](https://play.google.com/store/apps/details?id=com.nbdesigns.biokey)** · [Privacy policy](https://peacetothemountain.github.io/BioKey/privacy/) · [Support](https://peacetothemountain.github.io/BioKey/support/)
 
 [![Platform](https://img.shields.io/badge/Android-12%2B%20(API%2031%E2%80%9337.2)-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.5-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![UI](https://img.shields.io/badge/UI-Jetpack%20Compose%20%2F%20Material%203-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -38,7 +38,7 @@ An app lock for Android, modelled on Android 17’s own App lock: the apps you c
 - **Lock the apps you choose** behind your face or fingerprint, or your PIN, pattern or password. Only faces and fingerprints Android rates as strong are accepted.
 - **Covered at the tap.** With the accessibility engine, a locked app is covered the moment you tap it, before it draws anything.
 - **Stays unlocked while you use it,** and locks again when you leave: at once, after a delay you choose, or when the phone locks. Whenever the phone locks, every locked app locks with it.
-- **Profiles** (Personal, Finance, Social and Work, or your own), each with its own re-lock delay and on/off switch. Auto-sort locks the apps it recognises and puts each in one.
+- **Profiles** (Personal, Finance, Social and Work, or your own), each with its own re-lock delay and on/off switch. Auto-sort locks the apps it recognises and puts each in one, and you can re-sort built-in profiles anytime in Settings.
 - **Face or fingerprint only** (optional): your PIN no longer opens locked apps or BioKey. If someone adds their own fingerprint in Android’s settings, BioKey tells you. An optional **passphrase** of your own covers a wet finger or a locked-out sensor.
 - **Proof of a match:** each unlock must be signed by a key in the phone’s secure hardware, which signs only straight after checking you.
 - **Security activity:** optional failed unlock alerts, and a record of any time protection was off, a face or fingerprint was added, or protection was weakened.
@@ -97,9 +97,9 @@ Records are kept until you’ve seen them, and for 7 days after. Changing the ph
 
 BioKey switches between them by itself. It never claims to be an accessibility tool: Google Play rejects that and Play Protect blocks it.
 
-### Android 17’s own App lock
+### Android 17 and 18’s own App lock
 
-Android 17 QPR3 adds a native App lock, but turning it on needs `LOCK_APPS`, which only the default launcher can hold, so BioKey can’t use it. An app can be locked in both: the accessibility engine recognises Android’s prompt, and when it can be sure which app it was for, counts that unlock so you’re asked once. Otherwise (compatibility mode, an ambiguous name, “Face or fingerprint only” or failed unlock alerts on) BioKey asks too. Apps Android locks as well are marked “Also locked by Android”.
+Android 17 QPR3 and later (including Android 18) add a native App lock, but turning it on needs `LOCK_APPS`, which only the default launcher can hold, so BioKey can’t toggle it directly. Where Android offers it, BioKey links straight to Android’s App lock settings from Settings and per-app options. An app can be locked in both: the accessibility engine recognises Android’s prompt, and when it can be sure which app it was for, counts that unlock so you’re asked once. Otherwise (compatibility mode, an ambiguous name, “Face or fingerprint only” or failed unlock alerts on) BioKey asks too. Apps Android locks as well are marked “Also locked by Android”.
 
 ## Permissions
 
@@ -197,15 +197,15 @@ The unit tests run on the JVM with Robolectric and cover the locking rules, both
 - **Emulator gantlet:** `tools/emulator_gantlet.py` runs the device gantlet on foldable emulator profiles, Android 16 and 17, with both engines.
 - **Engine traces:** debug builds record what each engine was told and decided (`core/diagnostics/EngineTrace.kt`). Copy a trace to `app/src/test/resources/traces/` and `EngineReplayTest` replays it into the real engine.
 - **Engine cost:** `tools/engine_cost.py` measures each engine’s idle CPU time on an emulator or test phone.
-- **Baseline profile:** `./gradlew :app:generateBaselineProfile` on a prepared device (see `BaselineProfileGenerator`), then check in `app/src/release/generated/baselineProfiles/`.
+- **Baseline profile:** hand-maintained hot paths live in `app/src/main/baseline-prof.txt`; regenerate the device profile with `./gradlew :app:generateBaselineProfile` on a prepared device (see `BaselineProfileGenerator`), then check in `app/src/release/generated/baselineProfiles/`.
 
-CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: the gantlet, the rest of the tests, design screenshots, lint, and debug and R8 release builds. Changes to Markdown files alone run nothing.
+CI (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: the gantlet, the rest of the tests, design screenshots, lint, `:baselineprofile:compileNonMinifiedReleaseKotlin`, and debug and R8 release builds. A push to `main` that changes documentation, the GitHub Pages site, or issue/PR templates alone skips the build; pull requests always run CI so the required check reports.
 
 ## Project layout
 
 ```
 app/src/main/java/com/android/BioKey/
-core               FeatureLinks (engine, main screen and service names, installed at start)
+core               FeatureLinks (engine, main page and service names), BioKeyExecutors, BestEffort
 core/data          LockTimeoutMode, SecurityProfile, AppClassifier, PasswordManager, AppText
 core/security      SecurityVault (settings, locked apps, profiles), LockStateTracker (sessions),
                    SecurityEngine (BiometricPrompt), UnlockProof, OwnerPassphrase,
@@ -215,11 +215,12 @@ core/diagnostics   DiagnosticLog, EngineTrace and LatencyMarks (debug builds)
 core/receiver      Boot receiver
 feature/lock       BioKeyAccessibilityService, WindowReader, MaskController, UsageWatchService
                    (compatibility mode), ForegroundRules, SessionRules, LockScreenActivity,
-                   LockCoverView, SelfProtectionDetector, RecentsWatcher, AppLabels
+                   LockCoverView, SelfProtectionDetector, RecentsWatcher, AppLabels, AppInfoCache
 feature/main       MainActivity (BioKey's own lock), main page, profiles, settings, backup, log
 feature/setup      First-run setup
 feature/tile       Quick Settings tiles (Protection, Re-lock now, Lock this app)
-ui                 Brand, theme, disclosures, navigation, window protection, formatting
+ui                 brand, disclosure, format, navigation, security (window protection), theme
+```
 
 app/src/test/      Unit tests, the gantlet (Gantlet*.kt, listed in app/build.gradle.kts),
                    engine replays (resources/traces/)

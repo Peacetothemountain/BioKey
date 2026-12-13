@@ -12,13 +12,14 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.edit
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.android.BioKey.core.bestEffort
 
 /**
  * "Lock <new app>?": an app just installed that auto-sort didn't lock (it doesn't recognise every
@@ -73,8 +74,7 @@ object NewAppSuggestions {
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
-        // One made by an earlier version has no group yet: put in it once, then left alone.
-        if (nm.getNotificationChannel(CHANNEL_ID)?.group != null) return
+        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, context.getString(R.string.new_app_channel_name), NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = context.getString(R.string.new_app_channel_description)
@@ -160,7 +160,7 @@ object NewAppSuggestions {
      */
     fun refreshSummarySoon(context: Context) {
         val app = context.applicationContext
-        worker.execute { runCatching { updateSummary(app) } }
+        worker.execute { bestEffort { updateSummary(app) } }
     }
 
     /**
@@ -204,7 +204,7 @@ object NewAppSuggestions {
 
     /** Where the Lock button's work runs; tests run it at once. */
     @VisibleForTesting
-    internal var worker: Executor = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-new-app").apply { isDaemon = true } }
+    internal var worker: Executor = BioKeyExecutors.housekeeping
 
     private const val GROUP = "com.android.BioKey.NEW_APPS"
     private const val SUMMARY_ID = 1999

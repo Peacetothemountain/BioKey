@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -204,7 +204,8 @@ class LockExplainerTest {
         // The rest are drawn once the list has grown: waited for, not assumed (the run is slow under load).
         rule.waitUntil(5_000) { rule.onAllNodesWithTextCount("Scanner") == 1 }
         rule.onNodeWithText("Scanner").performScrollTo().assertIsDisplayed()
-        rule.onNodeWithText("Don’t show again").performScrollTo().performClick()
+        // Pinned footer stays visible without scrolling even after the list expands.
+        rule.onNodeWithText("Don’t show again").assertIsDisplayed().performClick()
         assertEquals(1, dontShow)
     }
 

@@ -24,12 +24,14 @@ import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
-import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.maxLengthReject
 import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -90,6 +92,7 @@ import com.android.BioKey.ui.theme.springPress
 import com.android.BioKey.ui.format.passphraseWaitText
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
+import com.android.BioKey.core.bestEffort
 
 /*
  * The owner passphrase on BioKey's own lock ([BioKeyLockScreen]): the Compose twin of the lock
@@ -137,14 +140,16 @@ internal fun PassphraseAndCancel(onUsePassphrase: () -> Unit, onCancel: () -> Un
  * Cancel, "Use passphrase" and Back, drawn as the cover draws them: at least 88 by 48dp, 16dp
  * either side of the word, in Material's titleSmall.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun CoverTextButton(text: String, onClick: () -> Unit) {
     TextButton(
         onClick = onClick,
+        shapes = ButtonDefaults.shapes(),
         contentPadding = PaddingValues(horizontal = 16.dp),
         modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 88.dp)
     ) {
-        Text(text, style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center)
+        Text(text, style = MaterialTheme.typography.titleSmallEmphasized, textAlign = TextAlign.Center)
     }
 }
 
@@ -163,6 +168,7 @@ private const val ANNOUNCE_HOLD_MS = 700L
  * autofilled, saved, suggested, learned, copied or restored; overwritten and dropped as soon as
  * it's handed over, a message or a wait comes, or the entry goes.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PassphraseEntry(
     gate: PassphraseGateState,
@@ -215,7 +221,7 @@ internal fun PassphraseEntry(
         }
     }
     val holdInput = remember {
-        InputTransformation.maxLength(OwnerPassphrase.MAX_LENGTH).then(InputTransformation {
+        InputTransformation.maxLengthReject(OwnerPassphrase.MAX_LENGTH).then(InputTransformation {
             if (holding) revertAllChanges() else if (length > 0) typedAgain()
         })
     }
@@ -295,7 +301,7 @@ internal fun PassphraseEntry(
     // (a check, a wait), it keeps focus and refuses what's typed ([holdInput]), so the keyboard
     // stays, nothing moves, and focus never lands on Back or the eye.
     LaunchedEffect(enabled) {
-        runCatching { focus.requestFocus() }
+        bestEffort { focus.requestFocus() }
         if (enabled) keyboard?.show()
     }
 
@@ -312,21 +318,22 @@ internal fun PassphraseEntry(
     // as they were (as on the cover): the outline and the line say it, the eye isn't a second error.
     val faint = scheme.onSurface.copy(alpha = 0.38f)
     val heldOutline = if (errorTone) scheme.error else scheme.onSurface.copy(alpha = 0.12f)
+    val pillFill = scheme.surfaceContainerHigh.copy(alpha = 0.72f)
     val fieldColors = if (enabled) {
         OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = Color.Transparent,
-            disabledContainerColor = Color.Transparent,
-            errorContainerColor = Color.Transparent,
+            focusedContainerColor = pillFill,
+            unfocusedContainerColor = pillFill,
+            disabledContainerColor = pillFill,
+            errorContainerColor = pillFill,
             errorCursorColor = scheme.primary,
             errorTrailingIconColor = scheme.onSurfaceVariant
         )
     } else {
         OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = Color.Transparent,
-            disabledContainerColor = Color.Transparent,
-            errorContainerColor = Color.Transparent,
+            focusedContainerColor = pillFill,
+            unfocusedContainerColor = pillFill,
+            disabledContainerColor = pillFill,
+            errorContainerColor = pillFill,
             focusedTextColor = faint,
             unfocusedTextColor = faint,
             errorTextColor = faint,
@@ -359,7 +366,7 @@ internal fun PassphraseEntry(
                         colors = IconButtonDefaults.iconButtonColors(disabledContentColor = LocalContentColor.current)
                     ) {
                         Icon(
-                            if (revealed) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                             contentDescription = stringResource(if (revealed) R.string.passphrase_hide else R.string.passphrase_show)
                         )
                     }
@@ -379,9 +386,9 @@ internal fun PassphraseEntry(
                 // In one row, 8dp above and below the words, not 16: at large text the room above
                 // the keyboard is short (never under 56dp all the same, so at usual sizes it's as upright).
                 contentPadding = if (compactTitle != null) {
-                    OutlinedTextFieldDefaults.contentPadding(start = 24.dp, top = 8.dp, bottom = 8.dp)
+                    OutlinedTextFieldDefaults.contentPaddingWithoutLabel(start = 24.dp, top = 8.dp, bottom = 8.dp)
                 } else {
-                    OutlinedTextFieldDefaults.contentPadding(start = 24.dp)
+                    OutlinedTextFieldDefaults.contentPaddingWithoutLabel(start = 24.dp)
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -429,8 +436,8 @@ internal fun PassphraseEntry(
     val unlockButton = @Composable { unlockModifier: Modifier ->
         Button(
             onClick = { submit() },
+            shapes = ButtonDefaults.shapes(),
             enabled = canSubmit,
-            shape = CircleShape,
             modifier = unlockModifier
                 .heightIn(min = 56.dp)
                 .springPress()
@@ -441,7 +448,7 @@ internal fun PassphraseEntry(
                 for ((label, shown) in listOf(R.string.lock_screen_unlock to !gate.busy, R.string.lock_passphrase_checking to gate.busy)) {
                     Text(
                         stringResource(label),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         modifier = if (shown) Modifier else Modifier.alpha(0f).clearAndSetSemantics { }
                     )
                 }

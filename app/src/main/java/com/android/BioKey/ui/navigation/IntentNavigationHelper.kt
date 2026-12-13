@@ -12,7 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.core.net.toUri
 import com.android.BioKey.R
 import com.android.BioKey.core.FeatureLinks
@@ -51,7 +51,7 @@ object IntentNavigationHelper {
         // Nothing opened and BioKey is still in front: take back the leave pass and the settings
         // pre-authorisation, which would otherwise stay usable by anyone for 2 minutes.
         LockStateTracker.onOwnAppResumed()
-        BioKeyMessages.show(context.getString(R.string.nav_settings_page_failed), Icons.Default.ErrorOutline)
+        BioKeyMessages.show(context.getString(R.string.nav_settings_page_failed), Icons.Rounded.ErrorOutline)
         return false
     }
 
@@ -142,6 +142,34 @@ object IntentNavigationHelper {
         preAuthorizeSelfProtection = false
     )
 
+    /** Android's built-in App lock settings page (Android 17 QPR3 / 37.2 and Android 18+). */
+    private fun appLockSettingsIntent(): Intent =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2
+        ) {
+            Intent(Settings.ACTION_APP_LOCK_SETTINGS)
+        } else {
+            Intent(APP_LOCK_SETTINGS_ACTION)
+        }
+
+    private const val APP_LOCK_SETTINGS_ACTION = "android.settings.APP_LOCK_SETTINGS"
+
+    /**
+     * Whether Android's own App lock settings page is available and exported on this device
+     * (Android 17 QPR3 / Android 18+). Blocking: call off the main thread.
+     */
+    fun hasAppLockSettingsPage(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2 &&
+            hasSystemPage(context, appLockSettingsIntent())
+
+    /** Opens Android's built-in App lock settings directly in Settings. */
+    fun openAppLockSettings(context: Context) = launchFallbackCascade(
+        context,
+        listOf(appLockSettingsIntent()),
+        preAuthorizeSelfProtection = false
+    )
+
     /** BioKey's own accessibility page (its switch), as Android names it to the app that opens it. */
     private fun accessibilityDetailsIntent(context: Context) = Intent(ACCESSIBILITY_DETAILS_SETTINGS)
         .putExtra(Intent.EXTRA_COMPONENT_NAME, FeatureLinks.accessibilityServiceName(context))
@@ -213,7 +241,7 @@ object IntentNavigationHelper {
     fun openWebPage(context: Context, url: String) {
         val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply { if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
         runCatching { context.startActivity(intent) }.onFailure {
-            BioKeyMessages.show(context.getString(R.string.nav_no_browser, url), Icons.Default.ErrorOutline)
+            BioKeyMessages.show(context.getString(R.string.nav_no_browser, url), Icons.Rounded.ErrorOutline)
         }
     }
 

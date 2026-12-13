@@ -20,8 +20,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     echo "Check out what you're pushing (git switch), then push again." >&2
     exit 1
   fi
-  # New files count too: Gradle builds every source file in app/, committed or not.
-  untracked=$(git ls-files --others --exclude-standard -- app gradle tools '*.gradle.kts' gradle.properties)
+  # New files count too: Gradle builds every source file in app/ and baselineprofile/, committed or not.
+  untracked=$(git ls-files --others --exclude-standard -- app baselineprofile gradle tools '*.gradle.kts' gradle.properties)
   if ! git diff --quiet HEAD -- 2>/dev/null || ! git diff --cached --quiet -- 2>/dev/null || [ -n "$untracked" ]; then
     echo "Not pushing to main: the gantlet would test changes that aren't in the push:" >&2
     git status --short >&2

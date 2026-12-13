@@ -6,6 +6,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.util.forEach
+import androidx.core.util.size
 
 /**
  * How the accessibility service looks at what's on screen, in one place. Nothing is looked at
@@ -61,9 +62,13 @@ internal class WindowReader(
         if (handlingEvent) eventWindows?.let { return it }
         val list: List<AccessibilityWindowInfo>? = try {
             val byDisplay = readWindows()
-            buildList {
-                byDisplay[Display.DEFAULT_DISPLAY]?.let { addAll(it) }
-                byDisplay.forEach { display, windows -> if (display != Display.DEFAULT_DISPLAY) addAll(windows) }
+            if (byDisplay.size == 1) {
+                byDisplay.valueAt(0)
+            } else {
+                buildList {
+                    byDisplay[Display.DEFAULT_DISPLAY]?.let { addAll(it) }
+                    byDisplay.forEach { display, windows -> if (display != Display.DEFAULT_DISPLAY) addAll(windows) }
+                }
             }
         } catch (_: Exception) {
             null
@@ -109,8 +114,14 @@ internal class WindowReader(
 
         /** The window the user is using: the active one, else a focused one. */
         fun frontWindow(list: List<AccessibilityWindowInfo>): AccessibilityWindowInfo? {
-            val apps = list.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            return apps.firstOrNull { it.isActive } ?: apps.firstOrNull { it.isFocused }
+            var focused: AccessibilityWindowInfo? = null
+            for (i in list.indices) {
+                val w = list[i]
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                if (w.isActive) return w
+                if (focused == null && w.isFocused) focused = w
+            }
+            return focused
         }
 
         /** Asks the window itself whose it is (an IPC): when it appeared without a state event. */

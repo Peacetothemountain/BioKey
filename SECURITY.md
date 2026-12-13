@@ -7,7 +7,7 @@ protect. Please report one privately, and give us a chance to fix it before itâ€
 
 | Version | Supported |
 |---|---|
-| The latest 2.0.x release (2.0.1 now) | Yes |
+| The latest 2.0.x release (2.0.4 now) | Yes |
 | 1.0.x | No: please update to 2.0 |
 
 Fixes go into the latest release. Please check that a problem still happens there before

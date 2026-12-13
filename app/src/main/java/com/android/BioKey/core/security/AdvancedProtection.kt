@@ -38,5 +38,5 @@ object AdvancedProtection {
     }
 
     /** [blocksBioKey] on Android [sdk], where [enabled] says whether Advanced Protection is on. */
-    internal fun blocksBioKey(sdk: Int, enabled: () -> Boolean): Boolean = sdk >= 37 && enabled()
+    internal fun blocksBioKey(sdk: Int, enabled: () -> Boolean): Boolean = sdk >= Build.VERSION_CODES.CINNAMON_BUN && enabled()
 }

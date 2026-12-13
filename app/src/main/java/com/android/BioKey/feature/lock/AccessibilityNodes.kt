@@ -3,6 +3,7 @@ package com.android.BioKey.feature.lock
 import android.graphics.Rect
 import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
+import com.android.BioKey.core.bestEffort
 
 /**
  * Hands a node back once read. Before Android 13 nodes were pooled and had to be recycled; from
@@ -12,7 +13,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 internal fun AccessibilityNodeInfo.release() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         @Suppress("DEPRECATION")
-        runCatching { recycle() }
+        bestEffort { recycle() }
     }
 }
 
@@ -32,7 +33,10 @@ internal object AccessibilityNodes {
                 if (++seen > maxNodes) continue
                 node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(found::add)
                 node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(found::add)
-                for (i in 0 until node.childCount) runCatching { node.getChild(i) }.getOrNull()?.let(queue::add)
+                for (i in 0 until node.childCount) {
+                    if (seen + queue.size >= maxNodes) break
+                    runCatching { node.getChild(i) }.getOrNull()?.let(queue::add)
+                }
             } finally {
                 if (node !== root) node.release()
             }
@@ -62,7 +66,10 @@ internal object AccessibilityNodes {
                     val whole = box.width() >= window.width() && box.height() >= window.height()
                     if (!box.isEmpty && !whole) area?.union(box) ?: run { area = Rect(box) }
                 }
-                for (i in 0 until node.childCount) runCatching { node.getChild(i) }.getOrNull()?.let(queue::add)
+                for (i in 0 until node.childCount) {
+                    if (seen + queue.size >= maxNodes) break
+                    runCatching { node.getChild(i) }.getOrNull()?.let(queue::add)
+                }
             } finally {
                 if (node !== root) node.release()
             }

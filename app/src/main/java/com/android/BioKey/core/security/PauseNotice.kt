@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import com.android.BioKey.core.bestEffort
 
 /**
  * While the owner has paused protection, says so outside BioKey: a quiet notification that stays
@@ -47,7 +48,7 @@ object PauseNotice {
         val vault = SecurityVault.getInstance(app)
         scope.launch {
             combine(vault.setupCompletedFlow, vault.globalLockEnabledFlow, vault.pausedUntilFlow) { _, _, _ -> }
-                .collect { runCatching { update(app) } }
+                .collect { bestEffort { update(app) } }
         }
     }
 
@@ -122,14 +123,27 @@ object PauseNotice {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != ACTION_RESUME) return
             val app = context.applicationContext
-            val vault = SecurityVault.getInstance(app)
-            if (vault.isSetupCompleted() && !vault.isProtectionActive()) {
-                DiagnosticLog.log("Protection resumed from its notification")
-                // Nothing unlocked during the pause carries over ([SecurityVault.resumeProtection]).
-                vault.resumeProtection()
+            // Run off the main thread: a cold tap loads SecurityVault from disk and posts IPCs.
+            val pending: PendingResult? = goAsync()
+            com.android.BioKey.core.BioKeyExecutors.housekeeping.execute {
+                try {
+                    val vault = SecurityVault.getInstance(app)
+                    if (vault.isSetupCompleted() && !vault.isProtectionActive()) {
+                        DiagnosticLog.log("Protection resumed from its notification")
+                        // Nothing unlocked during the pause carries over ([SecurityVault.resumeProtection]).
+                        vault.resumeProtection()
+                    }
+                    bestEffort { update(app) }
+                } finally {
+                    pending?.finish()
+                }
             }
-            runCatching { update(app) }
         }
+    }
+
+    @VisibleForTesting
+    internal fun awaitResumeForTests() {
+        val _ = com.android.BioKey.core.BioKeyExecutors.housekeeping.submit {}.get()
     }
 
     @VisibleForTesting

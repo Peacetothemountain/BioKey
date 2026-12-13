@@ -6,11 +6,12 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.edit
+import com.android.BioKey.core.BioKeyExecutors
 import java.security.KeyStore
-import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import com.android.BioKey.core.bestEffort
 
 /**
  * Notices when the phone's faces or fingerprints change: someone who knows the PIN can add their
@@ -39,7 +40,7 @@ object BiometricEnrollment {
     /** A change was found and is being recorded: written before the key is replaced, so it isn't lost. */
     private const val KEY_PENDING = "pending"
 
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-enrollment").apply { isDaemon = true } }
+    private val worker = BioKeyExecutors.singleLane("biokey-enrollment")
 
     /** Whether a strong face or fingerprint is set up; tests set their own. */
     @VisibleForTesting
@@ -67,7 +68,7 @@ object BiometricEnrollment {
 
     /** Looks now, on the calling thread (never the main one: the Keystore is slow), and records what changed. */
     fun checkNow(context: Context) {
-        runCatching { check(context.applicationContext) }
+        bestEffort { check(context.applicationContext) }
     }
 
     /**
@@ -78,8 +79,8 @@ object BiometricEnrollment {
         val app = context.applicationContext
         worker.execute {
             if (backgroundChecks) {
-                runCatching { check(app) }
-                runCatching { ScreenLockWatch.check(app) }
+                bestEffort { check(app) }
+                bestEffort { ScreenLockWatch.check(app) }
             }
         }
     }
@@ -95,28 +96,41 @@ object BiometricEnrollment {
         val watching = prefs.getBoolean(KEY_WATCHING, false)
         // A change found last time but not yet recorded (the process died in between).
         val pending = prefs.getString(KEY_PENDING, null)?.let { runCatching { Change.valueOf(it) }.getOrNull() }
+        var readState: KeyState? = null
         val change = pending ?: when {
             had && !has -> Change.REMOVED
             // Set up on a phone that had none, once BioKey was watching (a PIN-only phone, or one
             // whose last was removed): added. Not during BioKey's own setup, which may send the
             // owner to set one up.
             !had && has && (made || watching) -> Change.CHANGED
-            has -> when (runCatching { keyState() }.getOrNull()) {
-                KeyState.INVALIDATED -> Change.CHANGED
-                // Gone although made: Android destroyed it (removing the screen lock does that too).
-                KeyState.MISSING -> if (made) Change.CHANGED else Change.NONE
-                // VALID, or the Keystore failing to answer: nothing to say.
-                else -> Change.NONE
+            has -> {
+                readState = runCatching { keyState() }.getOrNull()
+                when (readState) {
+                    KeyState.INVALIDATED -> Change.CHANGED
+                    // Gone although made: Android destroyed it (removing the screen lock does that too).
+                    KeyState.MISSING -> if (made) Change.CHANGED else Change.NONE
+                    // VALID, or the Keystore failing to answer: nothing to say.
+                    else -> Change.NONE
+                }
             }
             else -> Change.NONE
         }
         // Noted durably before the key is replaced and the record is written.
         if (change != Change.NONE) prefs.edit(commit = true) { putString(KEY_PENDING, change.name) }
-        if (has) runCatching { renewKeyIfNeeded() }.onSuccess { prefs.edit(commit = true) { putBoolean(KEY_MADE, true) } }
+        // Only renew when the key wasn't just proven VALID above, avoiding a duplicate Keystore IPC.
+        var nowMade = made
+        if (has) {
+            if (readState == KeyState.VALID || runCatching { renewKeyIfNeeded() }.isSuccess) nowMade = true
+        }
         val setUp = SecurityVault.getInstance(context).isSetupCompleted()
-        prefs.edit(commit = true) {
-            putBoolean(KEY_HAD_BIOMETRIC, has)
-            if (setUp) putBoolean(KEY_WATCHING, true)
+        val nowWatching = watching || setUp
+        // Only fsync when one of the persisted flags actually changed (0 fsyncs on steady-state checks).
+        if (nowMade != made || has != had || nowWatching != watching) {
+            prefs.edit(commit = true) {
+                if (nowMade != made) putBoolean(KEY_MADE, nowMade)
+                if (has != had) putBoolean(KEY_HAD_BIOMETRIC, has)
+                if (nowWatching != watching) putBoolean(KEY_WATCHING, nowWatching)
+            }
         }
         val recorded = when (change) {
             Change.CHANGED -> ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.BIOMETRICS_CHANGED) != null

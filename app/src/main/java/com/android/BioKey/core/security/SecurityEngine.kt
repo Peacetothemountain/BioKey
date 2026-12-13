@@ -15,6 +15,7 @@ import com.android.BioKey.R
 import com.android.BioKey.core.diagnostics.EngineTrace
 import com.android.BioKey.core.diagnostics.LatencyMarks
 import java.lang.ref.WeakReference
+import com.android.BioKey.core.bestEffort
 
 /**
  * The single authentication path for BioKey: the system BiometricPrompt, exactly what Android's
@@ -190,13 +191,13 @@ class SecurityEngine private constructor() {
         if (forPackage == null) {
             activeConfirmation?.let {
                 activeConfirmation = null
-                runCatching { it.second.cancel() }
+                bestEffort { it.second.cancel() }
             }
         }
         val attempt = active ?: return
         if (forPackage != null && attempt.packageName != forPackage) return
         active = null
-        runCatching { attempt.cancel.cancel() }
+        bestEffort { attempt.cancel.cancel() }
     }
 
     /**
@@ -206,12 +207,12 @@ class SecurityEngine private constructor() {
     fun resetAuthenticatingStateFor(host: Activity) {
         activeConfirmation?.takeIf { it.first.get() === host }?.let {
             activeConfirmation = null
-            runCatching { it.second.cancel() }
+            bestEffort { it.second.cancel() }
         }
         val attempt = active ?: return
         if (attempt.host.get() !== host) return
         active = null
-        runCatching { attempt.cancel.cancel() }
+        bestEffort { attempt.cancel.cancel() }
     }
 
     /**
@@ -236,7 +237,8 @@ class SecurityEngine private constructor() {
         onConfirmed: () -> Unit
     ) {
         val app = activity.applicationContext
-        val strong = hasStrongBiometric(activity)
+        val status = strongStatus(activity)
+        val strong = status == BiometricManager.BIOMETRIC_SUCCESS
         // Where the passphrase stands in for a face or fingerprint, the screen lock never does:
         // whoever asks is sent to the passphrase first ([ERROR_USE_PASSPHRASE]'s counterpart inside
         // BioKey), and nothing here falls back to it.
@@ -246,7 +248,7 @@ class SecurityEngine private constructor() {
         }
         // Set up but unusable right now (a fault, an update pending): not the screen lock instead.
         // Nothing here needs doing this minute, and the PIN mustn't be enough to erase records.
-        if (!strong && hasEnrolledStrongBiometric(activity) && !screenLockIfSensorUnusable) {
+        if (!strong && isEnrolled(status) && !screenLockIfSensorUnusable) {
             onRefused(activity.getString(R.string.prompt_biometric_unavailable))
             return
         }
@@ -379,8 +381,10 @@ class SecurityEngine private constructor() {
         active = attempt
         val app = activity.applicationContext
         val name = appName.ifBlank { activity.getString(R.string.brand_name) }
-        val faceOrFingerOnly = biometricOnly(activity)
-        val passphrase = passphraseEntry && passphraseStandsIn(activity)
+        val vaultBiometricOnly = SecurityVault.getInstance(activity).isBiometricOnly()
+        val strongCheck = if (vaultBiometricOnly) strongStatus(activity) else null
+        val faceOrFingerOnly = vaultBiometricOnly && strongCheck == BiometricManager.BIOMETRIC_SUCCESS
+        val passphrase = passphraseEntry && vaultBiometricOnly && OwnerPassphrase.isSet(activity)
         BiometricEnrollment.checkSoon(activity)
         // "Face or fingerprint only" with a passphrase set, and no face or fingerprint that can be
         // used right now: the passphrase is asked for, not the screen lock, which is exactly what
@@ -393,10 +397,12 @@ class SecurityEngine private constructor() {
         // "Face or fingerprint only" is on, but the face or fingerprint can't be used right now (a
         // sensor fault, an update pending, or switched off for apps in Android's settings): the
         // screen lock is allowed so the owner isn't locked out, and that's recorded, as which it was.
-        if (!faceOrFingerOnly && SecurityVault.getInstance(activity).isBiometricOnly() && hasEnrolledStrongBiometric(activity)) {
+        if (!faceOrFingerOnly && vaultBiometricOnly && isEnrolled(strongCheck)) {
+            @SuppressLint("InlinedApi")
+            val switchedOff = strongCheck == BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS
             ProtectionGaps.recordOncePerProcess(
                 activity,
-                if (strongSwitchedOffForApps(activity)) ProtectionGaps.Change.BIOMETRIC_OFF_FOR_APPS else ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE
+                if (switchedOff) ProtectionGaps.Change.BIOMETRIC_OFF_FOR_APPS else ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE
             )
         } else if (faceOrFingerOnly) {
             // Usable again: switched off (or failing) another time is recorded another time.
@@ -510,7 +516,9 @@ class SecurityEngine private constructor() {
      * prompt's one button, a use Android's own documentation gives it.
      */
     private fun BiometricPrompt.Builder.setOtherWayIn(text: String, activity: Activity, onChosen: () -> Unit) {
-        if (Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
+        ) {
             val added = runCatching {
                 addFallbackOption(text, BiometricManager.ICON_TYPE_PASSWORD, activity.mainExecutor) { _, _ -> onChosen() }
             }.isSuccess

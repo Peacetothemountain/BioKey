@@ -33,6 +33,11 @@ internal object AppOrder {
     fun recentUse(context: Context): Map<String, Long> =
         runCatching { lastUsed(context) }.getOrDefault(emptyMap()).also { lastRead = it }
 
+    /** Drops cached usage timestamps under background memory pressure. */
+    fun clear() {
+        lastRead = emptyMap()
+    }
+
     private fun readUsage(context: Context): Map<String, Long> {
         if (!ProtectionEngine.hasUsageAccess(context)) return emptyMap()
         val usage = context.getSystemService(UsageStatsManager::class.java) ?: return emptyMap()
@@ -52,6 +57,6 @@ internal object AppOrder {
         apps.sortedWith(
             compareByDescending<AppItem> { lockedFirst(it.packageName) }
                 .thenByDescending { lastUsed[it.packageName] ?: 0L }
-                .thenBy { it.label.lowercase() }
+                .thenBy { it.labelLower }
         )
 }

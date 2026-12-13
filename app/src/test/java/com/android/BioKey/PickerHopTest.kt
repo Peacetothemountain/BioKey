@@ -58,9 +58,10 @@ class PickerHopTest {
     fun anyPhotoPickerOnTheDeviceIsAHelper() {
         install("com.vendor.gallery", Intent.ACTION_PICK, "image/*")
         install("com.vendor.camera", "android.media.action.IMAGE_CAPTURE")
+        installApp("com.google.android.photopicker", installer = null, partOfThePhone = true)
         assertTrue(ForegroundRules.isHopHelper(context, "com.vendor.gallery", null))
         assertTrue(ForegroundRules.isHopHelper(context, "com.vendor.camera", null))
-        // The system photo picker is a helper even before it's discovered.
+        // The system photo picker is a helper even before its picker intent is discovered.
         assertTrue(ForegroundRules.isHopHelper(context, "com.google.android.photopicker", null))
         assertFalse(ForegroundRules.isHopHelper(context, "com.example.game", null))
     }
@@ -99,8 +100,8 @@ class PickerHopTest {
             ForegroundRules.resetSystemLists()
             return ForegroundRules.isHopHelper(context, authenticator, null)
         }
-        // Not installed at all: there is nothing to distrust (and nothing that could come to the front).
-        assertTrue(counts())
+        // Not installed or hidden in another profile (e.g. Android 15+ Private Space): fail closed.
+        assertFalse(counts())
         // Installed from a file by hand: anyone can give a file that name.
         installApp(authenticator, installer = null)
         assertFalse(counts())
@@ -167,6 +168,9 @@ class PickerHopTest {
 
     @Test
     fun aSignInThatSendsYouToYourAuthenticatorKeepsTheSession() {
+        installApp("com.android.vending", installer = null, partOfThePhone = true)
+        installApp("com.google.android.gms", installer = null, partOfThePhone = true)
+        installApp("com.google.android.apps.authenticator2", installer = "com.android.vending")
         // App -> Google sign-in sheet -> the authenticator (locked too: BioKey's lock screen first) -> back.
         LockStateTracker.onAppUnlocked(chat)
         LockStateTracker.onAppLeft(chat, LockTimeoutMode.IMMEDIATE, hopTarget = "com.google.android.gms")
@@ -181,6 +185,7 @@ class PickerHopTest {
     @Test
     fun aCallOrAPermissionPageInTheMiddleIsNotLeaving() {
         for (between in listOf("com.google.android.dialer", "com.google.android.permissioncontroller", "com.android.settings")) {
+            installApp(between, installer = null, partOfThePhone = true)
             LockStateTracker.lockAll()
             LockStateTracker.onAppUnlocked(chat)
             assertTrue(ForegroundRules.isHopTarget(context, between, null))

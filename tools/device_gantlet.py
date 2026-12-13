@@ -153,7 +153,7 @@ def lock_and_unlock_phone(fingerprint):
     for _ in range(3):
         fingerprint.touch()
         time.sleep(1.5)
-        if "isKeyguardShowing=true" not in sh("dumpsys window | grep isKeyguardShowing"):
+        if "isKeyguardShowing=true" not in sh("dumpsys window | grep isKeyguardShowing", check=False):
             return
     raise RuntimeError("Couldn't unlock the phone with the fingerprint")
 
@@ -170,7 +170,7 @@ class ExposureWatcher:
     SCRIPT = (
         "f=/data/local/tmp/biokey_gantlet.raw; "
         "while [ -f {flag} ]; do "
-        "screencap {display} $f 2>/dev/null || continue; "
+        "{capture} || continue; "
         "set -- $(od -A n -t u4 -N 8 $f); w=$1; h=$2; line=\"F $(date +%s.%N)\"; "
         "for gy in 1 2 3 4 5 6 7; do for gx in 1 2 3 4 5 6 7; do "
         "o=$(( 16 + ((h*gy/8)*w + w*gx/8)*4 )); "
@@ -180,14 +180,24 @@ class ExposureWatcher:
 
     def __init__(self, rgb):
         self.rgb = rgb
-        ids = re.findall(r"^Display (\d+)", sh("dumpsys SurfaceFlinger --display-id"), re.M)
-        self.display = f"-d {ids[0]}" if len(ids) > 1 else ""
         self.proc = None
+
+    @staticmethod
+    def _capture_cmd():
+        ids = re.findall(r"^Display (\d+)", sh("dumpsys SurfaceFlinger --display-id", check=False), re.M)
+        if len(ids) <= 1:
+            return "screencap $f 2>/dev/null"
+        disp = sh("dumpsys display", check=False)
+        active = next(
+            (m.group(1) for m in re.finditer(r'uniqueId="local:(\d+)"[^}]*\bstate ON\b', disp) if m.group(1) in ids),
+            ids[0],
+        )
+        return f"(screencap -d {active} $f 2>/dev/null || screencap $f 2>/dev/null)"
 
     def start(self):
         sh(f"touch {self.FLAG}")
         cmd = [ADB] + (["-s", SERIAL] if SERIAL else []) + [
-            "shell", self.SCRIPT.format(flag=self.FLAG, display=self.display)]
+            "shell", self.SCRIPT.format(flag=self.FLAG, capture=self._capture_cmd())]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
     def stop(self):
@@ -375,7 +385,7 @@ def device_now():
 
 
 def keyguard_showing():
-    return "isKeyguardShowing=true" in sh("dumpsys window | grep isKeyguardShowing")
+    return "isKeyguardShowing=true" in sh("dumpsys window | grep isKeyguardShowing", check=False)
 
 
 def top_resumed():
@@ -419,7 +429,7 @@ def go_home_fully():
     for _ in range(4):
         # Folding can lock the phone (the "continue apps when folded" setting): with a fingerprint
         # to unlock it, carry on; without one, the scenario stops here.
-        if FINGERPRINT is not None and "isKeyguardShowing=true" in sh("dumpsys window | grep isKeyguardShowing"):
+        if FINGERPRINT is not None and "isKeyguardShowing=true" in sh("dumpsys window | grep isKeyguardShowing", check=False):
             lock_and_unlock_phone(FINGERPRINT)
         home()
         if launcher_package() in top_resumed():
@@ -431,8 +441,12 @@ def open_app(pkg):
     sh(f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n {shlex.quote(launch_component(pkg))}")
 
 
-def find_app_on_home_screen(label):
-    """Where [label]'s icon is on the home screen, opening the folder it's in if need be; None if nowhere."""
+def home_spots(labels, wait_reconnect=True):
+    """
+    Where each of [labels] is on the home screen (or inside a home-screen folder), read once
+    before scenarios run so uiautomator never suspends BioKey's accessibility engine mid-test.
+    Returns {label: (folder_tap_or_None, icon_tap)}.
+    """
     ui_dump = "/data/local/tmp/biokey_gantlet_ui.xml"
 
     def dump():
@@ -456,20 +470,36 @@ def find_app_on_home_screen(label):
         m = re.search(r'content-desc="' + re.escape(desc) + r'(?:,[^"]*)?"[^>]*?bounds="([^"]+)"', xml)
         return center(m.group(1)) if m else None
 
+    go_home_fully()
     xml = dump()
-    spot = find(xml, label)
-    if spot is None:
+    spots = {}
+    remaining = []
+    for label in labels:
+        spot = find(xml, label)
+        if spot is not None:
+            spots[label] = (None, spot)
+        else:
+            remaining.append(label)
+    if remaining:
         for folder in re.findall(r'content-desc="(Folder: [^"]+)"', xml):
-            go_home_fully()
-            tap = find(dump(), folder)
-            if tap is None:
-                continue
-            sh(f"input tap {tap[0]} {tap[1]}")
-            time.sleep(1.0)
-            spot = find(dump(), label)
-            if spot:
+            if not remaining:
                 break
-    return spot
+            go_home_fully()
+            folder_tap = find(dump(), folder)
+            if folder_tap is None:
+                continue
+            sh(f"input tap {folder_tap[0]} {folder_tap[1]}")
+            time.sleep(1.0)
+            folder_xml = dump()
+            for label in list(remaining):
+                spot = find(folder_xml, label)
+                if spot is not None:
+                    spots[label] = (folder_tap, spot)
+                    remaining.remove(label)
+    go_home_fully()
+    if wait_reconnect:
+        time.sleep(6)  # BioKey's accessibility engine reconnects.
+    return spots
 
 
 def screen_size():
@@ -484,7 +514,7 @@ def open_app_drawer():
     time.sleep(1.5)
 
 
-def drawer_spots(labels):
+def drawer_spots(labels, wait_reconnect=True):
     """
     Where each of [labels] is in the app drawer, read once (uiautomator suspends accessibility
     services while it reads, BioKey's engine included: never during a scenario).
@@ -511,15 +541,17 @@ def drawer_spots(labels):
             spots[label] = ((x1 + x2) // 2, (y1 + y2) // 2)
             break
     go_home_fully()
-    time.sleep(6)  # BioKey's accessibility engine reconnects.
+    if wait_reconnect:
+        time.sleep(6)  # BioKey's accessibility engine reconnects.
     return spots
 
 
 def app_label(pkg):
     check_package(pkg)
     out = sh(f"dumpsys package {shlex.quote(pkg)}")
-    m = re.search(r"nonLocalizedLabel=([^\s]+)", out)
-    return m.group(1) if m and m.group(1) != "null" else None
+    m = re.search(r"nonLocalizedLabel=(.+?)(?:\s+[A-Za-z_]+=|$)", out, re.M)
+    label = m.group(1).strip() if m else ""
+    return label if label and label != "null" else None
 
 
 class Result:
@@ -590,7 +622,7 @@ def run_open(result, pkg, launcher, how, settle=4.0):
     check_locked(result, events.read(), pkg, launcher, start)
 
 
-def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawer_spot=None):
+def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawer_spot=None, home_spot=None):
     def tapped_in_app_drawer(warm):
         def run(r):
             if drawer_spot is None:
@@ -604,7 +636,7 @@ def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawe
                 time.sleep(3)
                 go_home_fully()
             else:
-                sh(f"am force-stop {pkg}")
+                sh(f"am force-stop {shlex.quote(pkg)}")
             open_app_drawer()
             run_open(r, pkg, launcher, lambda: sh(f"input tap {drawer_spot[0]} {drawer_spot[1]}"))
         return run
@@ -625,7 +657,7 @@ def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawe
 
     def cold_start(r):
         go_home_fully()
-        sh(f"am force-stop {pkg}")
+        sh(f"am force-stop {shlex.quote(pkg)}")
         run_open(r, pkg, launcher, lambda: open_app(pkg))
 
     def warm_start(r):
@@ -639,13 +671,18 @@ def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawe
         if not label:
             r.skip("give its icon's name: --locked package=Name")
             return
-        go_home_fully()
-        sh(f"am force-stop {pkg}")
-        spot = find_app_on_home_screen(label)
-        if spot is None:
+        if home_spot is None:
             r.skip(f"no '{label}' icon on the home screen or in its folders")
             return
-        run_open(r, pkg, launcher, lambda: sh(f"input tap {spot[0]} {spot[1]}"))
+        if hinge is not None:
+            hinge.unfold()
+        go_home_fully()
+        sh(f"am force-stop {shlex.quote(pkg)}")
+        folder_tap, icon_tap = home_spot
+        if folder_tap is not None:
+            sh(f"input tap {folder_tap[0]} {folder_tap[1]}")
+            time.sleep(1.0)
+        run_open(r, pkg, launcher, lambda: sh(f"input tap {icon_tap[0]} {icon_tap[1]}"))
 
     def tapped_three_times_in_a_row(r):
         # As in the report: open, back out, open again, three times.
@@ -673,7 +710,7 @@ def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawe
             display.emulate(screen)
             try:
                 go_home_fully()
-                sh(f"am force-stop {pkg}")
+                sh(f"am force-stop {shlex.quote(pkg)}")
                 run_open(r, pkg, launcher, lambda: open_app(pkg))
             finally:
                 go_home_fully()
@@ -712,7 +749,7 @@ def scenarios(pkg, launcher, display, label, hinge=None, fingerprint=None, drawe
             hinge.fold() if folded else hinge.unfold()
             try:
                 go_home_fully()
-                sh(f"am force-stop {pkg}")
+                sh(f"am force-stop {shlex.quote(pkg)}")
                 run_open(r, pkg, launcher, lambda: open_app(pkg))
             finally:
                 go_home_fully()
@@ -892,13 +929,13 @@ def main():
     args = parser.parse_args()
     ADB = find_adb()
     SERIAL = args.serial
-    MAY_GO_HOME.update(args.may_go_home)
+    MAY_GO_HOME.update(check_package(pkg) for pkg in args.may_go_home)
     hinge = Hinge() if args.hinge else None
     fingerprint = FINGERPRINT = Fingerprint() if args.fingerprint else None
 
-    if "Awake" not in sh("dumpsys power | grep mWakefulness="):
+    if "Awake" not in sh("dumpsys power | grep mWakefulness=", check=False):
         sys.exit("Wake and unlock the phone first")
-    if "isKeyguardShowing=true" in sh("dumpsys window | grep isKeyguardShowing"):
+    if "isKeyguardShowing=true" in sh("dumpsys window | grep isKeyguardShowing", check=False):
         sys.exit("Unlock the phone first")
     version = re.search(r"versionName=(\S+)", sh(f"dumpsys package {BIOKEY}"))
     launcher = launcher_package()
@@ -909,20 +946,37 @@ def main():
     if display.may_emulate:
         print("Emulating foldables' screens: the home screen's layout may lose icons that don't fit them.")
     watcher = ExposureWatcher(tuple(map(int, args.watch_exposure.split(",")))) if args.watch_exposure else None
-    specs = [(spec.partition("=")[0], spec.partition("=")[2] or app_label(spec.partition("=")[0])) for spec in args.locked]
+    specs = []
+    for spec in args.locked:
+        pkg, _, explicit_label = spec.partition("=")
+        check_package(pkg)
+        specs.append((pkg, explicit_label or app_label(pkg)))
+    labels = [label for _, label in specs if label]
     spots = {}
-    if args.drawer:
+    home_icon_spots = {}
+    ran_uiautomator = False
+    if args.drawer and labels:
         if hinge is not None:
             hinge.unfold()
-        spots = drawer_spots([label for _, label in specs if label])
+        spots = drawer_spots(labels, wait_reconnect=False)
+        ran_uiautomator = True
         print(f"In the app drawer: {', '.join(spots) or 'none of them'}")
+    want_home_tap = not args.only or args.only.lower() in "tapped on the home screen (in a folder)"
+    if want_home_tap and labels:
+        if hinge is not None:
+            hinge.unfold()
+        home_icon_spots = home_spots(labels, wait_reconnect=False)
+        ran_uiautomator = True
+    if ran_uiautomator:
+        time.sleep(6)  # BioKey's accessibility engine reconnects after uiautomator pre-scans.
     results = []
     latency = LatencyMarks()
     # {(engine, scenario, "cover" or "prompt"): [ms after the launch]}, every app's together.
     timings = {}
     try:
         for pkg, label in specs:
-            for name, fn in scenarios(pkg, launcher, display, label, hinge, fingerprint, spots.get(label)):
+            for name, fn in scenarios(pkg, launcher, display, label, hinge, fingerprint,
+                                      spots.get(label), home_icon_spots.get(label)):
                 if args.only and args.only.lower() not in name.lower():
                     continue
                 result = Result(f"{pkg}: {name}")

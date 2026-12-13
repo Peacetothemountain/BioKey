@@ -4,13 +4,14 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.edit
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
+import com.android.BioKey.core.bestEffort
 
 /**
  * A locked app uninstalled with its data and installed again is locked again. Uninstalling drops
@@ -86,7 +87,8 @@ object ReinstallMemory {
      * Where certificates are read as apps are locked: off the caller's thread (the main one, from a
      * switch).
      */
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-reinstall").apply { isDaemon = true } }
+    private val worker: ExecutorService = BioKeyExecutors.housekeeping
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -98,7 +100,7 @@ object ReinstallMemory {
         override fun onSelected(context: Context, packages: Collection<String>) {
             val app = context.applicationContext
             val list = packages.toList()
-            worker.execute { runCatching { note(app, list) } }
+            worker.execute { bestEffort { note(app, list) } }
         }
     }
 
@@ -259,8 +261,18 @@ object ReinstallMemory {
         val signing = info.signingInfo ?: return@runCatching null
         val certs = signing.apkContentsSigners.orEmpty().toList() + signing.signingCertificateHistory.orEmpty().toList()
         val sha = MessageDigest.getInstance("SHA-256")
-        certs.mapTo(HashSet()) { cert -> sha.digest(cert.toByteArray()).joinToString("") { "%02x".format(it) } }
+        certs.mapTo(HashSet()) { cert -> toHexLower(sha.digest(cert.toByteArray())) }
     }.getOrNull()
+
+    private fun toHexLower(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
 
     private fun readSignerMap(context: Context): MutableMap<String, Set<String>> = runCatching {
         val json = JSONObject(prefs(context).getString(KEY_SIGNERS, null) ?: return@runCatching HashMap())

@@ -8,21 +8,22 @@ import android.content.Context
 import androidx.annotation.StringRes
 import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
-import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.maxLengthReject
 import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,6 +61,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.security.OwnerPassphrase
 import com.android.BioKey.ui.theme.BioKeyMessages
 import com.android.BioKey.ui.theme.DialogGap
@@ -71,6 +73,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.android.BioKey.core.bestEffort
 
 /*
  * Settings' "Passphrase" row: BioKey's own way in for when "Face or fingerprint only" is on and the
@@ -136,7 +139,7 @@ internal fun passphraseLengthOk(length: Int): Boolean = length in OwnerPassphras
 
 /** What the settings page draws for the row; null when it isn't shown. */
 internal class PassphraseRow(val title: String, val subtitle: String, val onClick: () -> Unit) {
-    val icon: ImageVector get() = Icons.Default.Key
+    val icon: ImageVector get() = Icons.Rounded.Key
 }
 
 private enum class PassphraseDialog { SET, CHANGE, REMOVE }
@@ -198,10 +201,10 @@ internal class PassphraseSetting internal constructor(private val activity: Acti
                     removingFromChange = false
                     dialog = null
                     val app = activity?.applicationContext ?: return@RemovePassphraseDialog
-                    OwnerPassphrase.clear(app)
+                    BioKeyExecutors.passphrase.execute { OwnerPassphrase.clear(app) }
                     isSet = false
                     // Nothing to undo with: the passphrase itself was never kept.
-                    BioKeyMessages.show(res.getString(R.string.passphrase_removed), Icons.Default.Delete)
+                    BioKeyMessages.show(res.getString(R.string.passphrase_removed), Icons.Rounded.Delete)
                 },
                 onDismiss = onCancel
             )
@@ -217,7 +220,7 @@ internal class PassphraseSetting internal constructor(private val activity: Acti
                         dialog = null
                         BioKeyMessages.show(
                             res.getString(if (showing == PassphraseDialog.CHANGE) R.string.passphrase_changed else R.string.passphrase_saved),
-                            Icons.Default.CheckCircle
+                            Icons.Rounded.CheckCircle
                         )
                     },
                     onRemove = { removingFromChange = true },
@@ -276,6 +279,7 @@ internal fun passphraseMismatch(first: CharSequence, again: CharSequence, finish
  * restored; it lives only in [remember], and is overwritten when the dialog goes. [store] is
  * [OwnerPassphrase.set] but in tests.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PassphraseEntryDialog(
     changing: Boolean,
@@ -328,7 +332,7 @@ internal fun PassphraseEntryDialog(
         if (busy) return
         if (!passphraseLengthOk(first.text.length)) {
             tooShortSaid = true
-            runCatching { firstFocus.requestFocus() }
+            bestEffort { firstFocus.requestFocus() }
             return
         }
         if (!first.text.contentEquals(again.text)) {
@@ -370,14 +374,14 @@ internal fun PassphraseEntryDialog(
     if (covered) return
     KeyboardSafeDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        icon = { Icon(Icons.Default.Key, contentDescription = null) },
+        icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
         title = { PassphraseDialogTitle(stringResource(if (changing) R.string.passphrase_change_title else R.string.passphrase_set_title)) },
         busy = busy,
         confirmButton = {
-            TextButton(onClick = { save() }, enabled = ready) { Text(stringResource(R.string.passphrase_save)) }
+            TextButton(onClick = { save() }, enabled = ready, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.passphrase_save)) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.prompt_cancel)) }
+            TextButton(onClick = onDismiss, enabled = !busy, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) }
         },
         // Changing is where an existing one is managed: removing is offered here, with the
         // dialog's buttons at their start, as a profile's "Delete profile" is in its dialog.
@@ -394,7 +398,7 @@ internal fun PassphraseEntryDialog(
             withTimeoutOrNull(WINDOW_FOCUS_WAIT_MS) { snapshotFlow { window.isWindowFocused }.first { it } }
             val toAgain = resumeAgain ?: againLast
             resumeAgain = null
-            runCatching { (if (toAgain) againFocus else firstFocus).requestFocus() }
+            bestEffort { (if (toAgain) againFocus else firstFocus).requestFocus() }
             keyboard?.show()
         }
         Text(stringResource(if (changing) R.string.passphrase_change_text else R.string.passphrase_set_text))
@@ -412,14 +416,14 @@ internal fun PassphraseEntryDialog(
                         label = { Text(stringResource(if (changing) R.string.passphrase_new_field else R.string.passphrase_field)) },
                         trailingIcon = { PassphraseEye(shown, enabled = !busy, onToggle = { shown = !shown }) },
                         isError = firstError != null,
-                        inputTransformation = InputTransformation.maxLength(OwnerPassphrase.MAX_LENGTH).then(edited),
+                        inputTransformation = InputTransformation.maxLengthReject(OwnerPassphrase.MAX_LENGTH).then(edited),
                         textObfuscationMode = obfuscation,
                         keyboardOptions = PassphraseKeyboard.copy(imeAction = ImeAction.Next),
                         // On to the second field once the first is long enough; until then, the rule is said.
                         onKeyboardAction = KeyboardActionHandler {
-                            if (passphraseLengthOk(first.text.length)) runCatching { againFocus.requestFocus() } else tooShortSaid = true
+                            if (passphraseLengthOk(first.text.length)) bestEffort { againFocus.requestFocus() } else tooShortSaid = true
                         },
-                        shape = CircleShape,
+                        shape = MaterialTheme.shapes.large,
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(firstFocus)
@@ -440,12 +444,12 @@ internal fun PassphraseEntryDialog(
                         enabled = !busy,
                         label = { Text(stringResource(R.string.passphrase_again_field)) },
                         isError = mismatch,
-                        inputTransformation = InputTransformation.maxLength(OwnerPassphrase.MAX_LENGTH).then(edited),
+                        inputTransformation = InputTransformation.maxLengthReject(OwnerPassphrase.MAX_LENGTH).then(edited),
                         textObfuscationMode = obfuscation,
                         keyboardOptions = PassphraseKeyboard.copy(imeAction = ImeAction.Done),
                         // Done saves when it can; otherwise what's wrong is said, and the keyboard stays.
                         onKeyboardAction = KeyboardActionHandler { save() },
-                        shape = CircleShape,
+                        shape = MaterialTheme.shapes.large,
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(againFocus)
@@ -479,14 +483,15 @@ private val PassphraseKeyboard = KeyboardOptions(keyboardType = KeyboardType.Pas
  * every dialog in the app that removes something: the icon over a centred title, and the
  * action in the error colour where a dialog's confirming button goes, Cancel beside it.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun RemovePassphraseDialog(@StringRes text: Int, onRemove: () -> Unit, onDismiss: () -> Unit) {
     KeyboardSafeDialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Default.Delete, contentDescription = null) },
+        icon = { Icon(Icons.Rounded.Delete, contentDescription = null) },
         title = { PassphraseDialogTitle(stringResource(R.string.passphrase_remove_title)) },
         confirmButton = { DestructiveTextButton(stringResource(R.string.passphrase_remove), onClick = onRemove) },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.prompt_cancel)) } }
+        dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } }
     ) {
         Text(stringResource(text))
     }

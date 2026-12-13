@@ -36,6 +36,12 @@ internal object InstalledAppsCache {
     @Volatile var autoSortedVersion: Int = -1
 
     fun isCurrent(version: Int): Boolean = this.version == version && apps.isNotEmpty()
+
+    /** Drops the cached launcher list under background memory pressure; reloaded on next visit. */
+    fun clear() {
+        apps = emptyList()
+        version = -1
+    }
 }
 
 /**
@@ -84,7 +90,24 @@ internal object AppIconCache {
     /** BioKey's screens went away: drop the icons unless they're back within a few minutes. */
     fun releaseLater() {
         main.removeCallbacks(release)
-        main.postDelayed(release, RELEASE_AFTER_MS)
+        if (icons.size() > 0) main.postDelayed(release, RELEASE_AFTER_MS)
+    }
+
+    /** Drops cached UI icons for [pkg] (e.g. after an app update changes its launcher icon). */
+    fun invalidate(pkg: String) {
+        val prefix = "$pkg/"
+        for (k in icons.snapshot().keys) {
+            if (k.startsWith(prefix)) icons.remove(k)
+        }
+    }
+
+    /**
+     * Releases all cached UI list icons immediately (when leaving BioKey or under Android 18's
+     * background service soft memory limits and trim callbacks).
+     */
+    fun evictNow() {
+        main.removeCallbacks(release)
+        icons.evictAll()
     }
 
     private fun render(context: Context, app: AppItem, sizePx: Int): Bitmap {
@@ -93,16 +116,19 @@ internal object AppIconCache {
             val source = PasswordManager.iconSource(pm)
             return AppIcons.render(pm.getApplicationIcon(source), sizePx)
         }
-        val user = app.user ?: Process.myUserHandle()
-        // The activity the list was read from, rather than asking the system for it again;
-        // looked up only for an app listed without one.
-        val launcher = app.launcher ?: context.getSystemService(LauncherApps::class.java)
-            ?.getActivityList(app.packageName, user)
-            ?.firstOrNull()
-        val drawable = launcher?.getIcon(0) ?: pm.getApplicationIcon(app.packageName)
+        val user = app.user
+        val drawable = if (user != null) {
+            context.getSystemService(LauncherApps::class.java)
+                ?.getActivityList(app.packageName, user)
+                ?.firstOrNull()
+                ?.getIcon(0)
+                ?: pm.getApplicationIcon(app.packageName)
+        } else {
+            pm.getApplicationIcon(app.packageName)
+        }
         // Render first, then badge, so the briefcase sits on top of the final icon.
         val rendered = AppIcons.render(drawable, sizePx)
-        return if (app.user != null) badged(context, rendered, user, sizePx) else rendered
+        return if (user != null) badged(context, rendered, user, sizePx) else rendered
     }
 }
 
@@ -128,8 +154,7 @@ internal suspend fun loadInstalledApps(context: Context): List<AppItem> {
                     packageName = pkg,
                     label = label,
                     category = AppClassifier.categorize(pkg, label, activity.applicationInfo.category),
-                    user = user.takeIf { it != myUser },
-                    launcher = activity
+                    user = user.takeIf { it != myUser }
                 )
             }
         }
@@ -153,7 +178,7 @@ internal suspend fun loadInstalledApps(context: Context): List<AppItem> {
     }
 
     passwordManagerItem(pm)?.let(items::add)
-    return items.distinctBy { it.packageName }.sortedBy { it.label.lowercase(java.util.Locale.ROOT) }
+    return items.distinctBy { it.packageName }.sortedBy { it.labelLower }
 }
 
 /**
@@ -174,9 +199,14 @@ private fun isInstalled(pm: PackageManager, pkg: String) = runCatching { pm.getP
 
 private fun badged(context: Context, icon: Bitmap, user: UserHandle, sizePx: Int): Bitmap {
     val drawable = context.packageManager.getUserBadgedIcon(icon.toDrawable(context.resources), user)
-    if (drawable is BitmapDrawable && drawable.bitmap != null) return drawable.bitmap
+    if (drawable is BitmapDrawable && drawable.bitmap != null) {
+        val badged = drawable.bitmap
+        if (badged !== icon) icon.recycle()
+        return badged
+    }
     return createBitmap(sizePx, sizePx).also { out ->
         drawable.setBounds(0, 0, sizePx, sizePx)
         drawable.draw(Canvas(out))
+        icon.recycle()
     }
 }

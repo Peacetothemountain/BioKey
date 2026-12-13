@@ -12,6 +12,7 @@ import android.os.UserManager
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.VisibleForTesting
 import com.android.BioKey.BioKeyApplication
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.diagnostics.EngineTrace
 import com.android.BioKey.core.security.AlsoLockedByAndroid
@@ -19,7 +20,7 @@ import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.UnlockAttempts
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import com.android.BioKey.core.bestEffort
 
 /**
  * The accessibility engine living alongside Android's own App lock (Android 17 QPR3): its cover
@@ -71,8 +72,8 @@ internal class AndroidAppLockWatch(
     @VisibleForTesting
     internal var promptWords: SystemAppLockPrompt? = null
 
-    /** The windows of the last window list read: what was on screen just before a cover came. */
-    private var lastWindowIds: Set<Int> = emptySet()
+    /** The windows of the last window list read: what was on screen just before a cover came. Reused in place to avoid per-event allocations. */
+    private val lastWindowIds = HashSet<Int>()
 
     /** Looks at the prompt of a waiting cover this many times at most (each a read of SystemUI's window). */
     private var promptReads = 0
@@ -123,7 +124,7 @@ internal class AndroidAppLockWatch(
      * wait behind it. Tests read in place.
      */
     @VisibleForTesting
-    internal var namesReader: Executor = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-app-lock-names").apply { isDaemon = true } }
+    internal var namesReader: Executor = BioKeyExecutors.singleLane("biokey-app-lock-names")
 
     fun isPending(now: Long = SystemClock.elapsedRealtime()) = state.isPending(now)
 
@@ -152,7 +153,7 @@ internal class AndroidAppLockWatch(
         handler.removeCallbacks(readNamesSoon)
         if (watchingApps) {
             watchingApps = false
-            runCatching { context.getSystemService(LauncherApps::class.java)?.unregisterCallback(appsWatch) }
+            bestEffort { context.getSystemService(LauncherApps::class.java)?.unregisterCallback(appsWatch) }
         }
         (namesReader as? ExecutorService)?.shutdownNow()
     }
@@ -178,7 +179,7 @@ internal class AndroidAppLockWatch(
     fun onCover(windowId: Int) {
         val now = SystemClock.elapsedRealtime()
         val wasPending = state.isPending(now)
-        state.onCover(windowId, now, before = lastWindowIds)
+        state.onCover(windowId, now, before = if (lastWindowIds.isEmpty()) emptySet() else HashSet(lastWindowIds))
         host.lowerTapCover(now)?.let { tapped ->
             state.guess(tapped)
             AlsoLockedByAndroid.note(context, tapped)
@@ -202,18 +203,21 @@ internal class AndroidAppLockWatch(
      * prompt's window ([SystemAppLockPrompt.isPromptWindow]) that wasn't there before the cover.
      */
     fun onWindows(list: List<AccessibilityWindowInfo>) {
-        val ids = list.mapTo(HashSet()) { it.id }
         val now = SystemClock.elapsedRealtime()
-        if (state.isPending(now)) {
+        val pending = state.isPending(now)
+        if (!pending && promptWords == null) return
+        lastWindowIds.clear()
+        for (i in list.indices) lastWindowIds.add(list[i].id)
+        if (pending) {
             val words = promptWords
-            for (w in list) {
+            for (i in list.indices) {
+                val w = list[i]
                 if (w.type == AccessibilityWindowInfo.TYPE_SYSTEM && state.mayBePromptWindow(w.id) && words?.isPromptWindow(w.title) == true) {
                     state.onPromptWindow(w.id)
                 }
             }
-            state.onWindows(ids, now)
+            state.onWindows(lastWindowIds, now)
         }
-        lastWindowIds = ids
     }
 
     /**
@@ -307,8 +311,13 @@ internal class AndroidAppLockWatch(
         }
         val pm = context.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        for (pkg in pm.queryIntentActivities(launcher, 0).mapNotNullTo(HashSet()) { it.activityInfo?.packageName }) {
-            record(runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)) }.getOrNull(), pkg)
+        val seen = HashSet<String>()
+        for (info in pm.queryIntentActivities(launcher, 0)) {
+            val ai = info.activityInfo ?: continue
+            val pkg = ai.packageName ?: continue
+            if (!seen.add(pkg)) continue
+            val appInfo = ai.applicationInfo ?: runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: continue
+            record(runCatching { pm.getApplicationLabel(appInfo) }.getOrNull(), pkg)
         }
         val me = Process.myUserHandle()
         val apps = context.getSystemService(LauncherApps::class.java)
@@ -328,7 +337,7 @@ internal class AndroidAppLockWatch(
      */
     fun checkPassed(pkg: String) {
         val now = SystemClock.elapsedRealtime()
-        if (pkg !in state.appsFor(now)) return
+        if (!state.hasApp(pkg, now)) return
         host.windowList()
         if (state.onInFront(pkg, now)) onPassed(pkg)
     }

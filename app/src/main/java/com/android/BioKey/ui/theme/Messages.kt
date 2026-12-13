@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
@@ -182,7 +183,9 @@ internal fun MessageHost(modifier: Modifier, isScreen: Boolean) {
     // A fresh bar area after each stop: the bar it dismissed would otherwise fade out over the
     // lock screen in the first frames back, still showing its text.
     var stops by remember { mutableIntStateOf(0) }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { stops++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        if (state.currentSnackbarData != null) stops++
+    }
     key(stops) { SnackbarHost(state, modifier) { data -> MessageBar(data) } }
 }
 
@@ -212,6 +215,7 @@ private suspend fun showOnce(
 }
 
 /** One message. [SnackbarHost] makes it a live region (and a pane), so it is read out once as it comes up. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun MessageBar(data: SnackbarData) {
     val visuals = data.visuals
@@ -249,9 +253,10 @@ internal fun MessageBar(data: SnackbarData) {
                 Spacer(Modifier.width(8.dp))
                 TextButton(
                     onClick = data::performAction,
+                    shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.inversePrimary)
                 ) {
-                    Text(label, style = MaterialTheme.typography.labelLarge)
+                    Text(label, style = MaterialTheme.typography.labelLargeEmphasized)
                 }
             }
         }

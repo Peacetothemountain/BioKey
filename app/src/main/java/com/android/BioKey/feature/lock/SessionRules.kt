@@ -60,6 +60,8 @@ internal class SessionRules(private val env: Env) {
         fun mayCover(pkg: String): Boolean
         /** The one app whose name is [title], if exactly one is. */
         fun appTitled(title: String): String? = null
+        /** Locked apps whose name or activity title matches [title], for failing closed on unreadable windows. */
+        fun lockedTitled(title: String): List<String> = emptyList()
         /** Whether [title] is [pkg]'s name or the title of one of its screens. */
         fun isTitleOf(pkg: String, title: String): Boolean = false
     }
@@ -240,10 +242,16 @@ internal class SessionRules(private val env: Env) {
     private fun titledFront(screen: Screen): String? {
         if (screen.front != UNIDENTIFIED_APP) return null
         val title = screen.frontTitle?.takeIf { it.isNotBlank() } ?: return null
+        val last = screen.lastForeground
+        val lastOpen = last != null && (!env.isLocked(last) || LockStateTracker.isAppUnlocked(last, env.timeoutOf(last)))
+        if (lastOpen && env.isTitleOf(last, title)) return null
+        val lockedMatches = env.lockedTitled(title)
+        if (lockedMatches.isNotEmpty()) {
+            if (lastOpen && lockedMatches.any { it in PasswordManager.aliasesOf(last) }) return null
+            lockedMatches.firstOrNull { env.mayCover(it) }?.let { return it }
+        }
         val app = env.appTitled(title) ?: return null
-        val last = screen.lastForeground ?: return app
-        val lastOpen = !env.isLocked(last) || LockStateTracker.isAppUnlocked(last, env.timeoutOf(last))
-        if (lastOpen && (app in PasswordManager.aliasesOf(last) || env.isTitleOf(last, title))) return null
+        if (lastOpen && app in PasswordManager.aliasesOf(last)) return null
         return app
     }
 

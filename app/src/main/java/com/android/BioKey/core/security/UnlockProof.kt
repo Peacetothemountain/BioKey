@@ -8,6 +8,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.edit
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -17,9 +18,9 @@ import java.security.SecureRandom
 import java.security.Security
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import com.android.BioKey.core.bestEffort
 
 /**
  * Proof that Android really matched a face, fingerprint or screen lock, beyond its word for it.
@@ -71,7 +72,7 @@ object UnlockProof {
         internal val publicKey: PublicKey
     )
 
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-unlock-proof").apply { isDaemon = true } }
+    private val worker = BioKeyExecutors.singleLane("biokey-unlock-proof")
     private val random = SecureRandom()
 
     private class Keys(val private: PrivateKey, val public: PublicKey)
@@ -83,6 +84,8 @@ object UnlockProof {
     /** When proof was left off, on the clock since boot ([sinceBoot]). */
     @Volatile private var offAt = 0L
     @Volatile private var saidNotReady = false
+    /** In-memory mirror of [KEY_SAID_UNPROVED] so [provedAgain] skips SharedPreferences reads on the main thread. */
+    @Volatile private var saidUnproved: Boolean? = null
 
     /** The clock since boot; tests set their own. */
     @VisibleForTesting
@@ -95,7 +98,7 @@ object UnlockProof {
         if (off || keys != null) return
         val app = context.applicationContext
         loading?.takeIf { !it.isDone }?.let { return }
-        loading = worker.submit { runCatching { load(app, makeIfMissing = true) } }
+        loading = worker.submit { bestEffort { load(app, makeIfMissing = true) } }
     }
 
     /**
@@ -162,13 +165,22 @@ object UnlockProof {
      * there is nothing to prove, and that has its own record): said in security activity, once.
      */
     private fun unproved(app: Context) {
-        runCatching {
+        bestEffort {
             if (app.getSystemService(KeyguardManager::class.java)?.isDeviceSecure != true) return
+            if (saidUnproved == true) return
             val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            if (p.getBoolean(KEY_SAID_UNPROVED, false)) return
+            if (p.getBoolean(KEY_SAID_UNPROVED, false)) {
+                saidUnproved = true
+                return
+            }
             // Marked as said only once it has been: a record refused (setup not finished yet)
             // is made at the next prompt that runs unproved, not lost for good.
-            if (record(app)) p.edit { putBoolean(KEY_SAID_UNPROVED, true) }
+            if (record(app)) {
+                p.edit { putBoolean(KEY_SAID_UNPROVED, true) }
+                saidUnproved = true
+            } else {
+                saidUnproved = false
+            }
         }
     }
 
@@ -184,9 +196,12 @@ object UnlockProof {
     private fun passphraseInstead(app: Context) = runCatching { neverLeftOff(app) }.getOrDefault(false)
 
     private fun provedAgain(app: Context) {
-        runCatching {
-            val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            if (p.getBoolean(KEY_SAID_UNPROVED, false)) p.edit { remove(KEY_SAID_UNPROVED) }
+        if (saidUnproved != false) {
+            bestEffort {
+                val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                if (p.getBoolean(KEY_SAID_UNPROVED, false)) p.edit { remove(KEY_SAID_UNPROVED) }
+                saidUnproved = false
+            }
         }
         // The key is there and working: the next time it isn't is news, in the log too.
         saidNotReady = false
@@ -198,7 +213,11 @@ object UnlockProof {
     @VisibleForTesting
     internal var prover: (Armed) -> Boolean = ::proveWithKeystore
 
-    /** The hooks above as they are outside tests ([resetForTests]). */
+    /** Readies a signature with the key: the call to the Keystore that fails when the key is gone. Replaced in tests. */
+    @VisibleForTesting
+    internal var signer: (PrivateKey) -> Signature = { key -> Signature.getInstance(SIGNATURE).apply { initSign(key) } }
+
+    /** The hooks above as they are outside tests ([resetForTests]): declared after all hook vars so `<clinit>` never captures null. */
     private val realHooks: () -> Unit = run {
         val armer = armer
         val prover = prover
@@ -225,16 +244,13 @@ object UnlockProof {
         saidUnavailable = false
         saidPassphraseInstead = false
         saidNotReady = false
+        saidUnproved = null
         offAt = 0L
         loading = null
     }
 
     @VisibleForTesting
     internal val isOffForTests: Boolean get() = off
-
-    /** Readies a signature with the key: the call to the Keystore that fails when the key is gone. Replaced in tests. */
-    @VisibleForTesting
-    internal var signer: (PrivateKey) -> Signature = { key -> Signature.getInstance(SIGNATURE).apply { initSign(key) } }
 
     /** As if this key had been loaded from the Keystore, which tests don't have. */
     @VisibleForTesting
@@ -270,7 +286,7 @@ object UnlockProof {
             // Loading takes a few hundredths of a second, so this prompt waits that long for it
             // rather than run unproved; making a new key can take longer, and then it does.
             prepareSoon(app)
-            runCatching { loading?.get(LOAD_WAIT_MS, TimeUnit.MILLISECONDS) }
+            bestEffort { loading?.get(LOAD_WAIT_MS, TimeUnit.MILLISECONDS) }
             keys ?: run {
                 // Still not there (a new key being made takes longer): said, so a prompt that ran
                 // without proof can be told from one that had it.
@@ -298,7 +314,7 @@ object UnlockProof {
                 else "The key that proves a match was destroyed (the screen lock was removed since): this prompt runs without that proof, and a new key is made"
             )
             keys = null
-            worker.execute { runCatching { load(app, makeIfMissing = true, replace = true) } }
+            worker.execute { bestEffort { load(app, makeIfMissing = true, replace = true) } }
             unprovedWithoutPassphrase(app)
             return null
         } catch (e: Exception) {
@@ -326,6 +342,9 @@ object UnlockProof {
 
     @Synchronized
     private fun load(app: Context, makeIfMissing: Boolean, replace: Boolean = false) {
+        if (saidUnproved == null) {
+            saidUnproved = runCatching { app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SAID_UNPROVED, false) }.getOrNull()
+        }
         if (keys != null && !replace) return
         try {
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

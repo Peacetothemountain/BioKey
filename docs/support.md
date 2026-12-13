@@ -55,7 +55,7 @@ This only happens when BioKey was installed from a file instead of Google Play. 
 2. Open Android Settings > Apps > **BioKey**, tap ⋮ (top right), then **Allow restricted settings**. The ⋮ item only appears after step 1.
 3. Go back to Android Settings > Accessibility and turn the service on.
 
-Installing from [Google Play](https://play.google.com/store/apps/details?id=com.nbdesigns.biokey) avoids this.
+Installing from [Google Play](https://play.google.com/store/apps/details?id=com.nbdesigns.biokey){: rel="noopener noreferrer"} avoids this.
 
 </div>
 </details>
@@ -90,10 +90,10 @@ They’re optional, but without them BioKey can’t tell you if protection stops
 </details>
 
 <details class="faq" id="q-android-app-lock" markdown="block">
-<summary>I also use Android 17’s own App lock</summary>
+<summary>I also use Android’s own App lock (Android 17 and later)</summary>
 <div class="faq__body" markdown="block">
 
-Both can lock the same app. With the accessibility service, BioKey recognises Android’s prompt and counts that unlock, so the app asks once; in compatibility mode, or when BioKey can’t be sure which app Android asked for, it asks twice. BioKey marks apps Android locks too (“Also locked by Android”).
+Both can lock the same app. On Android 17 QPR3 and later (including Android 18), BioKey links straight to **Android App lock** from Settings and from each app’s options so you can manage both side by side. With the accessibility service, BioKey recognises Android’s prompt and counts that unlock, so the app asks once; in compatibility mode, or when BioKey can’t be sure which app Android asked for, it asks twice. BioKey marks apps Android locks too (“Also locked by Android”).
 
 </div>
 </details>
@@ -240,7 +240,7 @@ If you switched protection off on purpose, **Stop reminding** on the card ends t
 <summary>BioKey offered to lock an app I just installed</summary>
 <div class="faq__body" markdown="block">
 
-Auto-sort locks the apps it recognises, when setup finishes and each time you install one, and puts them in a profile: Personal (camera, photos, files, notes, health, browsers, VPNs), Finance (banking, payments, crypto, investing), Social (social, chat, messaging, dating) or Work (email, calendar, documents, work tools, sign-in codes, password managers). It never moves an app that’s already in a profile. Turn it off in BioKey’s settings, **Auto-sort into profiles**.
+Auto-sort locks the apps it recognises, when setup finishes and each time you install one, and puts them in a profile: Personal (photos, files, notes, health, browsers, VPNs, personal email, password managers and authenticator apps), Finance (banking, payments, taxes, accounting, crypto, investing), Social (social, chat, messaging, dating) or Work (workplace email, documents, team chat, office and developer tools). It never moves an app that’s already in a profile unless you run **Re-sort built-in profiles** in BioKey’s settings. Turn it off in BioKey’s settings, **Auto-sort into profiles**.
 
 Any other app you install gets a notification with a **Lock** button. Turn that off with **Offer to lock new apps**.
 
@@ -302,7 +302,7 @@ If none of these fits, please [email us](#contact) with the diagnostic log.
 <summary>A locked app showed for a moment before it was covered</summary>
 <div class="faq__body" markdown="block">
 
-Some ways of opening an app can’t be covered at the tap: links from other apps, notifications, the quick-switch gesture, and in compatibility mode any app still in memory. Some banking apps also hide their windows from BioKey. The app still can’t be used until you unlock it. The full list is under [Limits](https://github.com/Peacetothemountain/BioKey#limits) in the README.
+Some ways of opening an app can’t be covered at the tap: links from other apps, notifications, the quick-switch gesture, and in compatibility mode any app still in memory. Some banking apps also hide their windows from BioKey. The app still can’t be used until you unlock it. The full list is under [Limits](https://github.com/Peacetothemountain/BioKey#limits){: rel="noopener noreferrer"} in the README.
 
 </div>
 </details>

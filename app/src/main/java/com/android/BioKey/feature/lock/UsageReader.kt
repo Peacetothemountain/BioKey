@@ -35,14 +35,24 @@ internal class UsageReader(
     private var pollsSinceLockCheck = LOCK_CHECK_POLLS
     private var lastDeviceLocked = false
 
+    /**
+     * Events already delivered within the recent [OVERLAP_MS] window, keyed on (activity, type, time).
+     * Eliminates ~13x redundant re-delivery of the same event across overlapping 150ms polls while
+     * still delivering genuinely late-arriving events within [OVERLAP_MS]. Worker thread only.
+     */
+    private data class DeliveredKey(val activity: String, val type: Int, val time: Long)
+    private val delivered = HashMap<DeliveredKey, Long>()
+
     /** The clock was changed: the next look reads afresh from now. */
     fun rebase() {
         rebaseNext = true
+        delivered.clear()
     }
 
     /** The next look is a look back: what was known about the screen no longer holds. */
     fun lookBackNext() {
         lookBackNext = true
+        delivered.clear()
     }
 
     /** The next look asks whether the phone is locked, whatever it finds. */
@@ -53,6 +63,7 @@ internal class UsageReader(
     /** The next look reads from [time] at the earliest (the screen coming back: what happened shortly before too). */
     fun readAgainFrom(time: Long) {
         queriedUntil = maxOf(queriedUntil, time)
+        delivered.clear()
     }
 
     /**
@@ -92,31 +103,61 @@ internal class UsageReader(
         // (The switch itself: a pause that ran out is ended on the main thread, see onBatch.)
         if (!vault.globalLockEnabledFlow.value || vault.getLockedPackages().isEmpty()) {
             wasIdle = true
+            delivered.clear()
             queriedUntil = now
             return Batch(current, deviceLocked(force = false), missing, idle = true)
         }
         if (lookBackNext || wasIdle) {
             lookBackNext = false
             wasIdle = false
+            delivered.clear()
             val floor = lookBackFloor(now)
             val (from, events) = lookBack(now, floor)
             val older = if (from > floor) lockedAppsBefore(floor, from, now) else emptyList()
             queriedUntil = now
+            recordDelivered(events, now - OVERLAP_MS)
             return Batch(current, deviceLocked(force = true), missing, fresh = true, from = from, events = events, older = older, readAt = now)
         }
         // The clock was changed, or went backwards (by hand, or corrected): nothing would look new any more.
         var rebasedFrom: Long? = null
         if (rebaseNext || now < queriedUntil) {
             rebaseNext = false
+            delivered.clear()
             queriedUntil = now
             rebasedFrom = now - OVERLAP_MS
         }
         val from = queriedUntil - OVERLAP_MS
-        val events = query(from, now)
+        val rawEvents = query(from, now)
+        val events = filterNewEvents(rawEvents, from)
         queriedUntil = now
         // Asked at once when something happened: a cover may depend on it (onBatch).
         val deviceLocked = deviceLocked(force = events.isNotEmpty() || rebasedFrom != null)
         return Batch(current, deviceLocked, missing, rebasedFrom = rebasedFrom, from = from, events = events, readAt = now)
+    }
+
+    private fun recordDelivered(events: List<UsageEvent>, keepSince: Long) {
+        for (i in events.indices) {
+            val e = events[i]
+            if (e.time >= keepSince) delivered[DeliveredKey(e.activity, e.type, e.time)] = e.time
+        }
+    }
+
+    private fun filterNewEvents(events: List<UsageEvent>, from: Long): List<UsageEvent> {
+        if (delivered.isNotEmpty()) {
+            val pruneBefore = from - OVERLAP_MS
+            delivered.values.removeAll { it < pruneBefore }
+        }
+        if (events.isEmpty()) return emptyList()
+        var fresh: ArrayList<UsageEvent>? = null
+        for (i in events.indices) {
+            val e = events[i]
+            val key = DeliveredKey(e.activity, e.type, e.time)
+            if (delivered.put(key, e.time) == null) {
+                if (fresh == null) fresh = ArrayList(events.size - i)
+                fresh.add(e)
+            }
+        }
+        return fresh ?: emptyList()
     }
 
     /**
@@ -205,7 +246,7 @@ internal class UsageReader(
     private fun read(from: Long, to: Long, screenOnToo: Boolean = false, packages: Set<String>? = null): UsageEvents? {
         val begin = from.coerceIn(0L, to)
         return try {
-            if (Build.VERSION.SDK_INT >= 35) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 // Only the events wanted: far less for Android to gather and send every poll.
                 val wanted = UsageEventsQuery.Builder(begin, to)
                 if (screenOnToo) wanted.setEventTypes(*ACTIVITY_AND_SCREEN_ON_EVENTS) else wanted.setEventTypes(*ACTIVITY_EVENTS)
@@ -226,8 +267,9 @@ internal class UsageReader(
         // A screensaver runs in an activity of its own (in the Clock's package, say): it isn't
         // that app opening, and it ends every session itself (ScreenReceiver).
         if (ForegroundRules.isDreamActivity(context, pkg, event.className)) return null
-        val lockedOverlay = pkg in ForegroundRules.SYSTEM_OVERLAYS && pkg in locked
-        return UsageEvent(event.eventType, pkg, event.className, event.timeStamp, lockedOverlay)
+        val systemOverlay = ForegroundRules.isSystemOverlay(context, pkg)
+        val lockedOverlay = systemOverlay && pkg in locked
+        return UsageEvent(event.eventType, pkg, event.className, event.timeStamp, lockedOverlay, isSystemOverlay = systemOverlay)
     }
 
     companion object {
@@ -246,7 +288,7 @@ internal class UsageReader(
             while (true) {
                 val from = maxOf(now - span, floor).coerceIn(0L, now)
                 val events = try {
-                    if (Build.VERSION.SDK_INT >= 35) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                         usage.queryEvents(UsageEventsQuery.Builder(from, now).setEventTypes(UsageEvents.Event.ACTIVITY_RESUMED).build())
                     } else {
                         @Suppress("DEPRECATION")
@@ -260,7 +302,8 @@ internal class UsageReader(
                     events.getNextEvent(event)
                     val pkg = event.packageName ?: continue
                     if (event.eventType != UsageEvents.Event.ACTIVITY_RESUMED || ForegroundRules.isDreamActivity(context, pkg, event.className)) continue
-                    UsageEvent(event.eventType, pkg, event.className, event.timeStamp).app?.let { last = it }
+                    val systemOverlay = ForegroundRules.isSystemOverlay(context, pkg)
+                    UsageEvent(event.eventType, pkg, event.className, event.timeStamp, isSystemOverlay = systemOverlay).app?.let { last = it }
                 }
                 if (last != null || from <= floor) return last
                 span *= LOOKBACK_GROWTH
@@ -285,8 +328,8 @@ internal class UsageReader(
         /** That look starts this far back and reaches [LOOKBACK_GROWTH] times further each time it finds nothing. */
         private const val FIRST_LOOKBACK_MS = 10_000L
         private const val LOOKBACK_GROWTH = 6
-        /** Permissions are checked again every this many polls (about 2 s), in case a change was missed. */
-        private const val PERMISSION_CHECK_POLLS = 13
+        /** Permissions are checked again every this many polls (about 10 s), as a backup to OnOpChangedListener. */
+        private const val PERMISSION_CHECK_POLLS = 67
         private val ACTIVITY_EVENTS = intArrayOf(
             UsageEvents.Event.ACTIVITY_RESUMED,
             UsageEvents.Event.ACTIVITY_PAUSED,

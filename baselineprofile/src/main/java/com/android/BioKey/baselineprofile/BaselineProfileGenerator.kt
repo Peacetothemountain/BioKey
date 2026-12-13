@@ -16,7 +16,7 @@ import org.junit.runner.RunWith
 /**
  * Generates BioKey's baseline profile and its startup profile: the code Android compiles ahead of
  * time, so the first cover after an install or update isn't drawn by interpreted code, and the
- * order R8 lays that code out in. Two journeys: BioKey starting to its main screen, and the lock
+ * order R8 lays that code out in. Two journeys: BioKey starting to its main page, and the lock
  * path, a locked app opened, covered, its lock screen up and cancelled, then Home.
  *
  *     ./gradlew :app:generateBaselineProfile
@@ -77,7 +77,7 @@ class BaselineProfileGenerator {
     private val lockedApp: String =
         InstrumentationRegistry.getArguments().getString("biokey.lockedApp") ?: DEFAULT_LOCKED_APP
 
-    /** Process start and the main screen (with BioKey's own prompt over it). */
+    /** Process start and the main page (with BioKey's own prompt over it). */
     @Test
     fun startup() = rule.collect(packageName = BIOKEY, includeInStartupProfile = true) {
         pressHome()
@@ -88,7 +88,7 @@ class BaselineProfileGenerator {
      * A locked app opened from Home: the engine's event, the shield's cover, the lock screen and
      * its prompt; then Back out of both, as the gantlet's "Back from the lock screen" does. In the
      * startup profile too: BioKey's process starts for its engine far more often than for its main
-     * screen, and covering the first locked app is the start that has to be fast.
+     * page, and covering the first locked app is the start that has to be fast.
      */
     @Test
     fun lockPath() = rule.collect(packageName = BIOKEY, includeInStartupProfile = true) {

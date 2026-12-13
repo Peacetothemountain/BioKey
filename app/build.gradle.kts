@@ -35,8 +35,13 @@ android {
         applicationId = "com.nbdesigns.biokey"
         minSdk = 31
         targetSdk = 37
-        versionCode = 23
-        versionName = "2.0.2"
+        versionCode = 25
+        versionName = "2.0.4"
+    }
+
+    // BioKey ships English strings only; strip 85+ unused AndroidX locale tables from resources.arsc.
+    androidResources {
+        localeFilters += listOf("en")
     }
 
     signingConfigs {
@@ -89,8 +94,8 @@ android {
     }
 
     // What only self-protection needs (the accessibility config's view IDs): in the builds that have it.
-    sourceSets.getByName("debug").res.srcDir("src/selfProtection/res")
-    if (selfProtectionInRelease) sourceSets.getByName("release").res.srcDir("src/selfProtection/res")
+    sourceSets.getByName("debug").res.directories.add("src/selfProtection/res")
+    if (selfProtectionInRelease) sourceSets.getByName("release").res.directories.add("src/selfProtection/res")
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -185,7 +190,12 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
-            // kotlinx-coroutines' debug-probe agent: it does nothing on Android.
+            excludes += "/META-INF/**/LICENSE.txt"
+            excludes += "/META-INF/*.version"
+            excludes += "/META-INF/*.kotlin_module"
+            // BioKey does not use kotlin-reflect or coroutines debug probes.
+            excludes += "/kotlin/*.kotlin_builtins"
+            excludes += "/kotlin/**/*.kotlin_builtins"
             excludes += "/DebugProbesKt.bin"
         }
         jniLibs {
@@ -256,7 +266,7 @@ kotlin {
 // release that only ever go to a test device or emulator: signed with the debug key, as the debug
 // build the device was set up with is, they install over it and keep its settings and locked apps.
 androidComponents {
-    onVariants(selector().withBuildType("nonMinifiedRelease")) { it.signingConfig.setConfig(android.signingConfigs.getByName("debug")) }
-    onVariants(selector().withBuildType("benchmarkRelease")) { it.signingConfig.setConfig(android.signingConfigs.getByName("debug")) }
+    onVariants(selector().withBuildType("nonMinifiedRelease")) { it.signingConfig.from(android.signingConfigs.getByName("debug")) }
+    onVariants(selector().withBuildType("benchmarkRelease")) { it.signingConfig.from(android.signingConfigs.getByName("debug")) }
 }
 

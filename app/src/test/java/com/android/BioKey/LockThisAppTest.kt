@@ -131,4 +131,9 @@ class LockThisAppTest {
         assertEquals(FrontApp.Outcome.NothingToLock, FrontApp.lock(context, null, notHome))
         assertTrue(vault.selectedAppsFlow.value.isEmpty())
     }
+
+    @Test
+    fun tileFlashMatchesLockAllDuration() {
+        assertEquals(2_000L, LockThisAppTileService.FlashMillis)
+    }
 }

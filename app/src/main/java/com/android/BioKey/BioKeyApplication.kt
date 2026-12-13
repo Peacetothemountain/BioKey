@@ -1,16 +1,21 @@
 package com.android.BioKey
 
 import android.app.Application
+import android.app.MemoryBudgetManager
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.LauncherApps
 import android.os.Build
+import android.os.Looper
+import android.os.StrictMode
 import android.os.UserManager
 import android.security.advancedprotection.AdvancedProtectionManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.data.AppClassifier
 import com.android.BioKey.core.diagnostics.DiagnosticLog
@@ -33,21 +38,22 @@ import com.android.BioKey.feature.lock.BioKeyAccessibilityService
 import com.android.BioKey.feature.lock.LockEngines
 import com.android.BioKey.feature.lock.ScreenReceiver
 import com.android.BioKey.feature.lock.VaultReactions
+import com.android.BioKey.feature.main.AppIconCache
+import com.android.BioKey.feature.main.AppOrder
+import com.android.BioKey.feature.main.InstalledAppsCache
 import com.android.BioKey.feature.main.MainActivity
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import com.android.BioKey.core.bestEffort
 
 class BioKeyApplication : Application() {
 
     companion object {
         private const val TAG = "BioKeyApplication"
-        private val initExecutor = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "biokey-async-init").apply { isDaemon = true }
-        }
+        private val initExecutor = BioKeyExecutors.singleLane("biokey-async-init")
         /** Waits for the start-up work already queued, so a test's own setup isn't raced by it. */
         @androidx.annotation.VisibleForTesting
         internal fun awaitInitForTests() {
@@ -79,6 +85,8 @@ class BioKeyApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        enableDebugStrictMode()
+        registerMemoryBudgetListener()
         // A process starting knows of no screensaver (ScreenReceiver hears the next one start).
         LockStateTracker.screensaverShowing = false
         // Before anything in core/ can ask: the engines and the main screen it opens.
@@ -110,7 +118,7 @@ class BioKeyApplication : Application() {
     /** Runs once, whichever of [onCreate]'s two looks or the unlock broadcast gets here first. */
     private fun initCredentialProtectedComponents() {
         if (!credentialInitDone.compareAndSet(false, true)) return
-        userUnlockedReceiver?.let { runCatching { unregisterReceiver(it) } }
+        userUnlockedReceiver?.let { bestEffort { unregisterReceiver(it) } }
         userUnlockedReceiver = null
         DiagnosticLog.init(this)
         val app = this
@@ -169,9 +177,72 @@ class BioKeyApplication : Application() {
     /** Switch engines the moment Advanced Protection is turned on or off. */
     private fun watchAdvancedProtection() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return
-        runCatching {
+        bestEffort {
             getSystemService(AdvancedProtectionManager::class.java)
                 ?.registerAdvancedProtectionCallback(mainExecutor) { ProtectionEngine.refresh(this) }
+        }
+    }
+
+    /**
+     * In debug builds on Android 17+ / Android 18+, detect any implicit URI permission grants
+     * early before Android 18's targetSdk 38 enforcement removes them.
+     */
+    private fun enableDebugStrictMode() {
+        if (!BuildConfig.DEBUG || Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN) return
+        val current = StrictMode.getVmPolicy()
+        StrictMode.setVmPolicy(
+            StrictMode.VmPolicy.Builder(current)
+                .detectImplicitUriPermissionGrant()
+                .penaltyLog()
+                .build()
+        )
+    }
+
+    /**
+     * Responds to Android 18's per-process soft memory limits and system trim signals by
+     * releasing UI-only bitmap and launcher caches while keeping locked-app cover info ready.
+     */
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            AppIconCache.evictNow()
+        }
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            InstalledAppsCache.clear()
+            AppOrder.clear()
+        }
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            AppInfoCache.trimBitmaps()
+        }
+    }
+
+    /**
+     * On Android 17 QPR2 (37.2) and Android 18+, listen for process memory budget notifications
+     * so BioKey proactively trims UI caches before the kernel swaps or reclaims background pages.
+     */
+    private fun registerMemoryBudgetListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA ||
+            Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.CINNAMON_BUN_2
+        ) return
+        bestEffort {
+            val manager = getSystemService(MemoryBudgetManager::class.java) ?: return
+            // Reuse the main looper instead of spawning a permanent HandlerThread: all four trim
+            // calls are microsecond in-memory evictions, keeping idle BioKey worker threads at 0.
+            manager.registerProcessOverBudgetListener(Looper.getMainLooper()) {
+                AppIconCache.evictNow()
+                InstalledAppsCache.clear()
+                AppOrder.clear()
+                AppInfoCache.trimBitmaps()
+            }
         }
     }
 
@@ -188,9 +259,11 @@ class BioKeyApplication : Application() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     val pkg = intent?.data?.schemeSpecificPart ?: return
                     val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+                    val pending: PendingResult? = goAsync()
                     initExecutor.execute {
                         try {
                             AppInfoCache.invalidate(pkg)
+                            AppIconCache.invalidate(pkg)
                             val vault = SecurityVault.getInstance(this@BioKeyApplication)
                             when (intent.action) {
                                 Intent.ACTION_PACKAGE_ADDED -> {
@@ -244,6 +317,8 @@ class BioKeyApplication : Application() {
                             _packageChangeVersion.update { it + 1 }
                         } catch (e: Exception) {
                             Log.w(TAG, "Error handling a package change: ${e.javaClass.simpleName}")
+                        } finally {
+                            pending?.finish()
                         }
                     }
                 }

@@ -112,6 +112,28 @@ class CompatibilityEngineTest {
         Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
         ShadowSettings.setCanDrawOverlays(true)
         LockStateTracker.resetForTests()
+        val pm = shadowOf(context.packageManager)
+        for (sysPkg in listOf(
+            "com.android.systemui",
+            "com.android.settings",
+            "com.android.vending",
+            "com.android.chrome",
+            PasswordManager.GMS,
+            PasswordManager.CREDENTIAL_MANAGER,
+            "com.android.credentialmanager",
+            "com.google.android.permissioncontroller",
+            "com.google.android.packageinstaller",
+            "com.google.android.documentsui"
+        )) {
+            pm.installPackage(PackageInfo().apply {
+                packageName = sysPkg
+                applicationInfo = ApplicationInfo().apply {
+                    packageName = sysPkg
+                    flags = ApplicationInfo.FLAG_SYSTEM
+                }
+            })
+        }
+        ForegroundRules.resetSystemLists()
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         vault.setAppLock(bank, true)
@@ -1909,5 +1931,20 @@ class CompatibilityEngineTest {
         assertFalse(LockStateTracker.isOwnTripActive())
         bioKeysScreenStops()
         assertFalse(LockStateTracker.isOwnAppUnlocked())
+    }
+
+    @Test
+    fun fullScreenSystemOverlayEndingForegroundAppExpiresItsSession() {
+        vault.setTimeoutMode(LockTimeoutMode.IMMEDIATE)
+        unlockBank()
+        event(ACTIVITY_PAUSED, bank)
+        event(ACTIVITY_RESUMED, "com.google.android.packageinstaller", "com.android.packageinstaller.PackageInstallerActivity")
+        event(ACTIVITY_STOPPED, bank)
+        step()
+        // Immediate hop to a verified system overlay stays valid briefly...
+        assertTrue(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
+        // ...but because onAppLeft ran once the bank stopped, staying inside the overlay ages out the hop.
+        step(LockStateTracker.HOP_MAX_MS + 1_000L)
+        assertFalse(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
     }
 }

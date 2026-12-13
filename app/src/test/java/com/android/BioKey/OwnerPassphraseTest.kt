@@ -68,6 +68,7 @@ class OwnerPassphraseTest {
             pepperCalls++
             softwareHmac(bytes)
         }
+        OwnerPassphrase.record = { _, _ -> }
     }
 
     private fun softwareHmac(bytes: ByteArray): ByteArray =

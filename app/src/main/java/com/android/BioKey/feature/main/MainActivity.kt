@@ -2,6 +2,7 @@ package com.android.BioKey.feature.main
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -13,11 +14,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PauseCircle
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.BioKey.R
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.security.BiometricEnrollment
 import com.android.BioKey.core.security.AlsoLockedByAndroid
@@ -72,9 +77,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         /** Passphrase checks: slow on purpose, so never on the main thread, and one at a time. */
-        private val passphraseChecks = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-            Thread(r, "biokey-own-passphrase").apply { isDaemon = true }
-        }
+        private val passphraseChecks = BioKeyExecutors.passphrase
 
         const val ACTION_PAUSE_PROTECTION = "com.android.BioKey.action.PAUSE_PROTECTION"
         /**
@@ -82,7 +85,6 @@ class MainActivity : ComponentActivity() {
          * exported, so no other app can open the sheet (this activity is, as the launcher entry).
          */
         const val PAUSE_PROTECTION_ALIAS = "com.android.BioKey.feature.main.PauseProtection"
-        private const val IDLE_CHECK_INTERVAL_MS = 5_000L
 
         /** Whether [intent] asks for the pause sheet, which only BioKey's own tile can. */
         internal fun isPauseRequest(intent: Intent?): Boolean =
@@ -152,7 +154,12 @@ class MainActivity : ComponentActivity() {
                     // sheet, the screen turning off): BioKey's screens go at once.
                     launch { LockStateTracker.ownLocks.collect { if (!LockStateTracker.isOwnAppUnlocked()) onOwnSessionEnded() } }
                     while (isAuthenticated) {
-                        delay(IDLE_CHECK_INTERVAL_MS)
+                        val remaining = LockStateTracker.ownIdleRemainingMs()
+                        if (remaining <= 0L) {
+                            if (!LockStateTracker.isOwnAppUnlocked()) onOwnSessionEnded()
+                            break
+                        }
+                        delay(remaining + 50L)
                         if (!LockStateTracker.isOwnAppUnlocked()) onOwnSessionEnded()
                     }
                 }
@@ -207,14 +214,22 @@ class MainActivity : ComponentActivity() {
                             // BioKey was opened with the screen lock, on a phone with a face or
                             // fingerprint: maybe not the owner. Recorded, and told at the next unlock.
                             ProtectionGaps.recordIfScreenLock(this@MainActivity, ProtectionGaps.Change.PAUSED)
+                            Haptics.pause(window.decorView)
                             vault.pauseProtection(duration)
-                            BioKeyMessages.show(getString(R.string.home_protection_paused), Icons.Default.PauseCircle)
+                            BioKeyMessages.show(getString(R.string.home_protection_paused), Icons.Rounded.PauseCircle)
                         },
                         onDismiss = { pauseRequested = false }
                     )
                 }
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Re-apply edge-to-edge system bar icon contrast on live light/dark switches
+        // (e.g. automatic light/dark wallpaper switching) since MainActivity handles uiMode.
+        enableEdgeToEdge()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -318,6 +333,10 @@ class MainActivity : ComponentActivity() {
             // A pause sheet left open goes with the session, as home's other sheets do: it doesn't
             // come back by itself after the next unlock.
             pauseRequested = false
+            // Android 18 background service soft memory limits don't dispatch TRIM_MEMORY_UI_HIDDEN
+            // while BioKey's accessibility or watch service runs: release UI caches promptly.
+            AppIconCache.evictNow()
+            AppOrder.clear()
         }
     }
 
@@ -501,6 +520,7 @@ class MainActivity : ComponentActivity() {
                             return@runOnUiThread
                         }
                         closePassphrase()
+                        Haptics.unlock(window.decorView)
                         engine.ownAppOpenedWithPassphrase()
                         LockStateTracker.onOwnAppUnlocked()
                         isAuthenticated = true
@@ -508,6 +528,7 @@ class MainActivity : ComponentActivity() {
                         afterUnlock()
                     }
                     is OwnerPassphrase.Outcome.Mismatch -> {
+                        Haptics.reject(window.decorView)
                         passphraseGate.error = getString(R.string.lock_passphrase_wrong)
                         if (outcome.waitMs > 0L) passphraseGate.waitUntilElapsed = SystemClock.elapsedRealtime() + outcome.waitMs
                     }
@@ -579,20 +600,24 @@ class MainActivity : ComponentActivity() {
 }
 
 /** Pause choices, as a sheet matching the rest of BioKey. */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PauseProtectionDialog(onPause: (Long?) -> Unit, onDismiss: () -> Unit) {
     val options = listOf(
-        Triple(Icons.Default.Timer, stringResource(R.string.activity_pause_15_minutes), 15 * 60_000L),
-        Triple(Icons.Default.Schedule, stringResource(R.string.activity_pause_1_hour), 60 * 60_000L),
-        Triple(Icons.Default.PauseCircle, stringResource(R.string.activity_pause_until_resumed), null)
+        Triple(Icons.Rounded.Timer, stringResource(R.string.activity_pause_15_minutes), 15 * 60_000L),
+        Triple(Icons.Rounded.Schedule, stringResource(R.string.activity_pause_1_hour), 60 * 60_000L),
+        Triple(Icons.Rounded.PauseCircle, stringResource(R.string.activity_pause_until_resumed), null)
     )
     BioKeySheet(onDismissRequest = onDismiss) {
-        ProtectDialogWindow()
-        Column(Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 28.dp)
+        ) {
             Text(
                 stringResource(R.string.home_pause_protection),
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineSmallEmphasized,
                 modifier = Modifier
                     .padding(horizontal = 28.dp)
                     .semantics { heading() }

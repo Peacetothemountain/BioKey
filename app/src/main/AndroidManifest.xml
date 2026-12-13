@@ -105,6 +105,36 @@
         <package android:name="com.vivo.appstore" />
         <package android:name="org.fdroid.fdroid" />
         <package android:name="org.fdroid.basic" />
+        <!-- System overlays and settings/installer hosts (ForegroundRules.SYSTEM_OVERLAYS and
+             SelfProtectionDetector.HOST_PACKAGES): declared here so PackageManager provenance
+             verification can distinguish real system apps from sideloaded package-name squatters. -->
+        <package android:name="com.android.systemui" />
+        <package android:name="com.google.android.permissioncontroller" />
+        <package android:name="com.android.permissioncontroller" />
+        <package android:name="com.google.android.packageinstaller" />
+        <package android:name="com.android.packageinstaller" />
+        <package android:name="com.google.android.webview" />
+        <package android:name="com.android.webview" />
+        <package android:name="com.google.android.as" />
+        <package android:name="com.google.android.apps.wellbeing" />
+        <package android:name="com.google.android.intentresolver" />
+        <package android:name="com.android.intentresolver" />
+        <package android:name="com.google.android.markup" />
+        <package android:name="com.android.companiondevicemanager" />
+        <package android:name="com.samsung.android.packageinstaller" />
+        <package android:name="com.miui.packageinstaller" />
+        <package android:name="com.coloros.packageinstaller" />
+        <package android:name="com.oppo.packageinstaller" />
+        <package android:name="com.vivo.packageinstaller" />
+        <package android:name="com.samsung.android.lool" />
+        <package android:name="com.miui.securitycenter" />
+        <package android:name="com.coloros.safecenter" />
+        <package android:name="com.oplus.safecenter" />
+        <package android:name="com.oplus.battery" />
+        <package android:name="com.samsung.accessibility" />
+        <package android:name="com.vivo.permissionmanager" />
+        <package android:name="com.iqoo.secure" />
+        <package android:name="com.huawei.systemmanager" />
         <!-- Apps the user can pick to lock. -->
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -134,6 +164,9 @@
         </intent>
         <intent>
             <action android:name="com.android.settings.action.OPEN_PRIVATE_SPACE_SETTINGS" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.APP_LOCK_SETTINGS" />
         </intent>
         <intent>
             <action android:name="android.settings.ACCESSIBILITY_SETTINGS" />

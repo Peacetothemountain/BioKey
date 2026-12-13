@@ -1,56 +1,116 @@
-# BioKey's baseline profile: code Android compiles ahead of time, so covers and lock screens don't
-# run interpreted after an install or update. Google Play compiles it at install; other installs
-# get it from ProfileInstaller on first launch, and it takes effect at the next background
-# optimisation (usually while the phone is idle and charging). It covers the lock path of both
-# engines (accessibility events, compatibility mode, the cover and what it draws with, the lock
-# event. Compose and the other libraries bring their own profiles.
-#
-# Written by hand, with wildcards. The generator (baselineprofile/, ./gradlew
-# :app:generateBaselineProfile) records the methods that really run instead, into
-# app/src/release/generated/baselineProfiles/, and AGP merges the two. This file can go once a
-# generated profile is checked in.
+# BioKey's baseline profile: code Android compiles ahead of time, so covers, lock screens,
+# startup, and the main UI don't run interpreted after an install or update. Google Play compiles
+# it at install; sideloads get it from ProfileInstaller on first launch. AGP merges this file with
+# app/src/release/generated/baselineProfiles/baseline-prof.txt.
 
 # Process start.
 HSPLcom/android/BioKey/BioKeyApplication**->**(**)**
 Lcom/android/BioKey/BioKeyApplication**;
 
-# LockCoverView, LockLauncher, LockScreenActivity and the rules they apply.
+# LockCoverView, LockLauncher, LockScreenActivity, Accessibility/Watch engines, and rules.
 HSPLcom/android/BioKey/feature/lock/**->**(**)**
 Lcom/android/BioKey/feature/lock/**;
 
-# Sessions, settings and the system checks the lock path makes.
+# Sessions, settings, hardware proof, passphrase, and protection records.
+HSPLcom/android/BioKey/core/BioKeyExecutors**->**(**)**
 HSPLcom/android/BioKey/core/security/LockStateTracker**->**(**)**
 HSPLcom/android/BioKey/core/security/SecurityVault**->**(**)**
 HSPLcom/android/BioKey/core/security/SecurityEngine**->**(**)**
 HSPLcom/android/BioKey/core/security/ProtectionEngine**->**(**)**
 HSPLcom/android/BioKey/core/security/AdvancedProtection**->**(**)**
+HSPLcom/android/BioKey/core/security/UnlockProof**->**(**)**
+HSPLcom/android/BioKey/core/security/OwnerPassphrase**->**(**)**
+HSPLcom/android/BioKey/core/security/UnlockAttempts**->**(**)**
+HSPLcom/android/BioKey/core/security/UnlockMethods**->**(**)**
+HSPLcom/android/BioKey/core/security/ProtectionGaps**->**(**)**
+HSPLcom/android/BioKey/core/security/AlsoLockedByAndroid**->**(**)**
+HSPLcom/android/BioKey/core/security/BiometricEnrollment**->**(**)**
+HSPLcom/android/BioKey/core/security/ScreenLockWatch**->**(**)**
+HSPLcom/android/BioKey/core/security/LockAllNow**->**(**)**
+HSPLcom/android/BioKey/core/security/PauseNotice**->**(**)**
 HSPLcom/android/BioKey/ui/security/WindowProtection**->**(**)**
+Lcom/android/BioKey/core/BioKeyExecutors**;
 Lcom/android/BioKey/core/security/LockStateTracker**;
 Lcom/android/BioKey/core/security/SecurityVault**;
 Lcom/android/BioKey/core/security/SecurityEngine**;
 Lcom/android/BioKey/core/security/ProtectionEngine**;
 Lcom/android/BioKey/core/security/AdvancedProtection**;
+Lcom/android/BioKey/core/security/UnlockProof**;
+Lcom/android/BioKey/core/security/OwnerPassphrase**;
+Lcom/android/BioKey/core/security/UnlockAttempts**;
+Lcom/android/BioKey/core/security/UnlockMethods**;
+Lcom/android/BioKey/core/security/ProtectionGaps**;
+Lcom/android/BioKey/core/security/AlsoLockedByAndroid**;
+Lcom/android/BioKey/core/security/BiometricEnrollment**;
+Lcom/android/BioKey/core/security/ScreenLockWatch**;
+Lcom/android/BioKey/core/security/LockAllNow**;
+Lcom/android/BioKey/core/security/PauseNotice**;
 Lcom/android/BioKey/ui/security/WindowProtection**;
+
+# Core data & diagnostics.
+HSPLcom/android/BioKey/core/data/AppClassifier**->**(**)**
 HSPLcom/android/BioKey/core/data/PasswordManager**->**(**)**
 HSPLcom/android/BioKey/core/data/LockTimeoutMode**->**(**)**
 HSPLcom/android/BioKey/core/data/SecurityProfile**->**(**)**
+HSPLcom/android/BioKey/core/data/AppText**->**(**)**
+Lcom/android/BioKey/core/data/AppClassifier**;
 Lcom/android/BioKey/core/data/PasswordManager**;
 Lcom/android/BioKey/core/data/LockTimeoutMode**;
 Lcom/android/BioKey/core/data/SecurityProfile**;
+Lcom/android/BioKey/core/data/AppText**;
 HSPLcom/android/BioKey/core/diagnostics/DiagnosticLog**->**(**)**
 Lcom/android/BioKey/core/diagnostics/DiagnosticLog**;
 
-# What the cover draws with: the wordmark (WordmarkView, LogoLayer, LogoArt, VineSlither), the
-# icon renderer, and the "Remove animations" check of its glow.
+# Brand graphics (WordmarkView, KeyMark, BioKeyLogo, HeaderMatrixDotsExpressive), icons, theme, formatters, and navigation.
 HSPLcom/android/BioKey/ui/brand/**->**(**)**
 Lcom/android/BioKey/ui/brand/**;
 HSPLcom/android/BioKey/ui/AppIcons**->**(**)**
 Lcom/android/BioKey/ui/AppIcons**;
-HSPLcom/android/BioKey/ui/theme/BioKeyThemeKt;->animationsEnabled(Landroid/content/Context;)Z
-Lcom/android/BioKey/ui/theme/BioKeyThemeKt;
+HSPLcom/android/BioKey/ui/theme/**->**(**)**
+Lcom/android/BioKey/ui/theme/**;
+HSPLcom/android/BioKey/ui/format/**->**(**)**
+Lcom/android/BioKey/ui/format/**;
+HSPLcom/android/BioKey/ui/disclosure/**->**(**)**
+Lcom/android/BioKey/ui/disclosure/**;
+HSPLcom/android/BioKey/ui/navigation/**->**(**)**
+Lcom/android/BioKey/ui/navigation/**;
 
-# lock-all.
+# Quick Settings tiles.
+HSPLcom/android/BioKey/feature/tile/**->**(**)**
+Lcom/android/BioKey/feature/tile/**;
 
-# BioKey's own lock, which MainActivity shows when BioKey opens.
+# BioKey's main UI, Home list, cards, dialogs, and Settings (Compose 1.13 / Material 3 1.5 Expressive).
 HSPLcom/android/BioKey/feature/main/MainActivity**->**(**)**
+HSPLcom/android/BioKey/feature/main/MainScreenExpressive**->**(**)**
+HSPLcom/android/BioKey/feature/main/HomeHeader**->**(**)**
+HSPLcom/android/BioKey/feature/main/HomeListParts**->**(**)**
+HSPLcom/android/BioKey/feature/main/HomeCards**->**(**)**
+HSPLcom/android/BioKey/feature/main/HomeDialogs**->**(**)**
+HSPLcom/android/BioKey/feature/main/HomeViewModel**->**(**)**
+HSPLcom/android/BioKey/feature/main/AppModels**->**(**)**
+HSPLcom/android/BioKey/feature/main/InstalledApps**->**(**)**
+HSPLcom/android/BioKey/feature/main/AppOrder**->**(**)**
+HSPLcom/android/BioKey/feature/main/ConfirmOwner**->**(**)**
+HSPLcom/android/BioKey/feature/main/LockExplainer**->**(**)**
+HSPLcom/android/BioKey/feature/main/LockExplainSheet**->**(**)**
+HSPLcom/android/BioKey/feature/main/PassphraseConfirmDialog**->**(**)**
+HSPLcom/android/BioKey/feature/main/PassphraseSetting**->**(**)**
+HSPLcom/android/BioKey/feature/main/ProfileSheets**->**(**)**
+HSPLcom/android/BioKey/feature/main/SettingsScreenExpressive**->**(**)**
 Lcom/android/BioKey/feature/main/MainActivity**;
+Lcom/android/BioKey/feature/main/MainScreenExpressive**;
+Lcom/android/BioKey/feature/main/HomeHeader**;
+Lcom/android/BioKey/feature/main/HomeListParts**;
+Lcom/android/BioKey/feature/main/HomeCards**;
+Lcom/android/BioKey/feature/main/HomeDialogs**;
+Lcom/android/BioKey/feature/main/HomeViewModel**;
+Lcom/android/BioKey/feature/main/AppModels**;
+Lcom/android/BioKey/feature/main/InstalledApps**;
+Lcom/android/BioKey/feature/main/AppOrder**;
+Lcom/android/BioKey/feature/main/ConfirmOwner**;
+Lcom/android/BioKey/feature/main/LockExplainer**;
+Lcom/android/BioKey/feature/main/LockExplainSheet**;
+Lcom/android/BioKey/feature/main/PassphraseConfirmDialog**;
+Lcom/android/BioKey/feature/main/PassphraseSetting**;
+Lcom/android/BioKey/feature/main/ProfileSheets**;
+Lcom/android/BioKey/feature/main/SettingsScreenExpressive**;

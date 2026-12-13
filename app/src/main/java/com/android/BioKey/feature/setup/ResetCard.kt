@@ -12,9 +12,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.GppMaybe
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GppMaybe
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -47,24 +48,25 @@ internal const val SETUP_RESET_MORE_TAG = "setup_reset_more"
  * day", collapsed at first, so the steps stay in view: what can't be done for a day, and [wait],
  * from when a backup can be restored or a passphrase set, and why.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun ResetCard(headline: String, what: String, wait: String, modifier: Modifier = Modifier) {
+internal fun ResetCard(headline: String, what: String, wait: @Composable () -> String, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
     var open by rememberSaveable { mutableStateOf(false) }
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(20.dp),
         color = lerp(colors.surfaceContainerHighest, colors.errorContainer, if (dark) 0.45f else 0.7f),
         contentColor = colors.onErrorContainer,
         modifier = modifier.fillMaxWidth()
     ) {
         Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)) {
-            Icon(Icons.Default.GppMaybe, contentDescription = null, modifier = Modifier.padding(top = 1.dp).size(20.dp.scaledWithText()))
+            Icon(Icons.Rounded.GppMaybe, contentDescription = null, modifier = Modifier.padding(top = 1.dp).size(20.dp.scaledWithText()))
             Spacer(Modifier.width(12.dp))
             Column {
                 // One stop for a screen reader: what happened, read whole.
                 Column(Modifier.semantics(mergeDescendants = true) { }) {
-                    Text(headline, style = MaterialTheme.typography.titleSmall)
+                    Text(headline, style = MaterialTheme.typography.titleSmallEmphasized)
                     Text(what, style = MaterialTheme.typography.bodyMedium)
                 }
                 val state = stringResource(if (open) R.string.common_expanded else R.string.common_collapsed)
@@ -80,11 +82,11 @@ internal fun ResetCard(headline: String, what: String, wait: String, modifier: M
                 ) {
                     Text(
                         stringResource(R.string.setup_reset_wait_title),
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelLargeEmphasized,
                         modifier = Modifier.weight(1f)
                     )
                     Icon(
-                        if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                         contentDescription = null,
                         modifier = Modifier.size(24.dp.scaledWithText())
                     )
@@ -93,7 +95,7 @@ internal fun ResetCard(headline: String, what: String, wait: String, modifier: M
                     Column(Modifier.padding(bottom = 8.dp).semantics(mergeDescendants = true) { }) {
                         Text(stringResource(R.string.setup_reset_wait_text), style = MaterialTheme.typography.bodyMedium)
                         Spacer(Modifier.height(8.dp))
-                        Text(wait, style = MaterialTheme.typography.bodyMedium)
+                        Text(wait(), style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }
