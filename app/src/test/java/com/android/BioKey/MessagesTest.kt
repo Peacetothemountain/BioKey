@@ -20,8 +20,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.android.BioKey.ui.theme.BioKeyMessageHost
 import com.android.BioKey.ui.theme.BioKeyMessages
 import com.android.BioKey.ui.theme.MessageHost
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,6 +41,12 @@ class MessagesTest {
 
     @get:Rule
     val rule = createComposeRule()
+
+    @Before
+    @After
+    fun resetMessages() {
+        BioKeyMessages.resetForTests()
+    }
 
     /** BioKey's screen, started and stopped by the test. */
     private val screen = object : LifecycleOwner {

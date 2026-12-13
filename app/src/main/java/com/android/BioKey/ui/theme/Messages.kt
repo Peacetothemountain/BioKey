@@ -43,13 +43,12 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.platform.AccessibilityManager
@@ -110,8 +109,12 @@ object BioKeyMessages {
     /** Handed on to another host near the end of its time, it still stays long enough to be read. */
     internal const val LEAST_LEFT_MS = 500L
 
-    private val channel = Channel<Message>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    internal val pending = channel.receiveAsFlow()
+    /**
+     * The latest unshown message waiting for the active top host to claim ([claim]). Using a
+     * [MutableStateFlow] instead of a [kotlinx.coroutines.channels.Channel] prevents a cancelling
+     * host from stealing and dropping a handed-over message while its collector unwinds.
+     */
+    internal val pending = MutableStateFlow<Message?>(null)
 
     /** Hosts on screen, the one showing messages last: the screen's own, then any dialog's or sheet's over it. */
     internal val hosts = MutableStateFlow<List<Any>>(emptyList())
@@ -128,18 +131,33 @@ object BioKeyMessages {
         onGone: (() -> Unit)? = null,
         onAction: (() -> Unit)? = null
     ) {
-        channel.trySend(Message(message, icon, actionLabel, onAction, onGone))
+        val next = Message(message, icon, actionLabel, onAction, onGone)
+        val replaced = pending.getAndUpdate { next }
+        if (replaced != null) {
+            val _ = Handler(Looper.getMainLooper()).post { replaced.gone() }
+        }
     }
 
-    private val main by lazy { Handler(Looper.getMainLooper()) }
+    /** Atomically claims [message] only if [token] is currently the top host. */
+    internal fun claim(message: Message, token: Any): Boolean =
+        hosts.value.lastOrNull() === token && pending.compareAndSet(message, null)
 
     /**
      * Raises [message] again if [carriesOn] still holds once the host giving it up is done with
-     * it. Checked then, not now: until its cancellation completes, that host is still in the stack
-     * and still listening, and would take the message back.
+     * it. Checked then, not now: Compose forgets [LaunchedEffect] before [DisposableEffect], so
+     * until `onDispose` finishes removing the old host from [hosts], it is still on top.
      */
     internal fun resend(message: Message, carriesOn: () -> Boolean) {
-        main.post { if (carriesOn()) channel.trySend(message.again()) else message.gone() }
+        val _ = Handler(Looper.getMainLooper()).post {
+            if (carriesOn() && pending.compareAndSet(null, message.again())) return@post
+            message.gone()
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun resetForTests() {
+        pending.value = null
+        hosts.value = emptyList()
     }
 }
 
@@ -176,7 +194,13 @@ internal fun MessageHost(modifier: Modifier, isScreen: Boolean) {
         // off, say) is gone when it comes back, behind its lock, rather than offering its action there.
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             BioKeyMessages.hosts.map { it.lastOrNull() === token }.distinctUntilChanged().collectLatest { onTop ->
-                if (onTop) BioKeyMessages.pending.collectLatest { message -> showOnce(state, message, handOver, accessibility) }
+                if (onTop) {
+                    BioKeyMessages.pending.filterNotNull().collectLatest { message ->
+                        if (BioKeyMessages.claim(message, token)) {
+                            showOnce(state, message, handOver, accessibility)
+                        }
+                    }
+                }
             }
         }
     }
