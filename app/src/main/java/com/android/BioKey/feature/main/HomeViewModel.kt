@@ -3,7 +3,7 @@ package com.android.BioKey.feature.main
 import android.app.Application
 import android.content.Context
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.rounded.Delete
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +19,8 @@ import com.android.BioKey.core.security.UnlockMethods
 import com.android.BioKey.ui.theme.BioKeyMessages
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,7 +48,9 @@ internal data class HomeState(
      */
     val canAddBiometric: Boolean = false,
     /** That card put away ("No thanks"); back once the screen lock is removed ([ScreenLockWatch]). Null until read. */
-    val addBiometricDismissed: Boolean? = null
+    val addBiometricDismissed: Boolean? = null,
+    /** How many apps auto-sort locked as home first opened after setup: its card, until seen ([HomeViewModel.autoSortPassed]). */
+    val autoSortLocked: Int = 0
 )
 
 /** What Review opens with: whether the owner is proven, and until when a face or fingerprint change is held. */
@@ -71,7 +75,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             hasStrongBiometric = SecurityEngine.lastKnownEnrolledStrongBiometric() ?: false,
             alertsMuted = lastAlertsMuted ?: false,
             remindersStopped = lastRemindersStopped ?: false,
-            lockSettingsDismissed = lastLockSettingsDismissed
+            lockSettingsDismissed = lastLockSettingsDismissed,
+            autoSortLocked = lastAutoSortLocked ?: 0
         )
     )
     internal val state: StateFlow<HomeState> = _state.asStateFlow()
@@ -81,27 +86,44 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
      * when paused.
      */
     fun refresh(): Job = viewModelScope.launch {
-        launch(Dispatchers.IO) {
-            val dismissed = homePrefs(app).getBoolean(KEY_LOCK_SETTINGS_DISMISSED, false).also { lastLockSettingsDismissed = it }
-            _state.update { it.copy(lockSettingsDismissed = dismissed) }
-            val stopped = ProtectionAlerts.remindersStopped(app).also { lastRemindersStopped = it }
-            _state.update { it.copy(remindersStopped = stopped) }
-        }
-        launch(Dispatchers.IO) {
-            val strong = UnlockAttempts.hasStrongBiometric(app)
-            _state.update { it.copy(hasStrongBiometric = strong) }
-            val muted = UnlockAttempts.channelMuted(app).also { lastAlertsMuted = it }
-            _state.update { it.copy(alertsMuted = muted) }
-            // Past their 7 days, gone from the disk too.
-            UnlockAttempts.prune(app)
-            ProtectionGaps.prune(app)
-        }
-        launch(Dispatchers.IO) {
-            // The screen lock gone (or back) since: recorded, and home's card follows.
-            ScreenLockWatch.check(app)
-            val canAdd = UnlockMethods.canAddStrongBiometric(app)
-            val dismissed = ScreenLockWatch.addBiometricDismissed(app)
-            _state.update { it.copy(canAddBiometric = canAdd, addBiometricDismissed = dismissed) }
+        coroutineScope {
+            val prefsTask = async(Dispatchers.IO) {
+                val prefs = homePrefs(app)
+                val dismissed = prefs.getBoolean(KEY_LOCK_SETTINGS_DISMISSED, false).also { lastLockSettingsDismissed = it }
+                val autoSorted = prefs.getInt(KEY_AUTO_SORT_NOTE, 0).also { lastAutoSortLocked = it }
+                val stopped = ProtectionAlerts.remindersStopped(app).also { lastRemindersStopped = it }
+                Triple(dismissed, autoSorted, stopped)
+            }
+            val securityTask = async(Dispatchers.IO) {
+                val strong = UnlockAttempts.hasStrongBiometric(app)
+                val muted = UnlockAttempts.channelMuted(app).also { lastAlertsMuted = it }
+                // Past their 7 days, gone from the disk too.
+                UnlockAttempts.prune(app)
+                ProtectionGaps.prune(app)
+                strong to muted
+            }
+            val lockWatchTask = async(Dispatchers.IO) {
+                // The screen lock gone (or back) since: recorded, and home's card follows.
+                ScreenLockWatch.check(app)
+                val canAdd = UnlockMethods.canAddStrongBiometric(app)
+                val dismissed = ScreenLockWatch.addBiometricDismissed(app)
+                canAdd to dismissed
+            }
+            val (lockSettingsDismissed, autoSorted, remindersStopped) = prefsTask.await()
+            val (strong, muted) = securityTask.await()
+            val (canAdd, addBiometricDismissed) = lockWatchTask.await()
+            // Single atomic emission avoids 5 cascading home-screen recompositions on every resume.
+            _state.update {
+                it.copy(
+                    lockSettingsDismissed = lockSettingsDismissed,
+                    autoSortLocked = autoSorted,
+                    remindersStopped = remindersStopped,
+                    hasStrongBiometric = strong,
+                    alertsMuted = muted,
+                    canAddBiometric = canAdd,
+                    addBiometricDismissed = addBiometricDismissed
+                )
+            }
         }
     }
 
@@ -140,6 +162,36 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         // Written in the background by SharedPreferences itself: nothing to cancel if home goes.
         homePrefs(app).edit { putBoolean(KEY_LOCK_SETTINGS_DISMISSED, true) }
     }
+
+    /**
+     * Auto-sort's pass over the whole list, as home opens, locked [locked] apps. The first pass
+     * after setup ([markAutoSortNotePending]) is told on home, once; any other changes nothing.
+     */
+    fun autoSortPassed(locked: Int) {
+        if (!autoSortNotePending(app)) return
+        val count = locked.coerceAtLeast(0)
+        lastAutoSortLocked = count
+        _state.update { it.copy(autoSortLocked = count) }
+        homePrefs(app).edit {
+            remove(KEY_AUTO_SORT_NOTE_PENDING)
+            if (count > 0) putInt(KEY_AUTO_SORT_NOTE, count) else remove(KEY_AUTO_SORT_NOTE)
+        }
+    }
+
+    /** The auto-sort card put away: only by "Got it" (leaving home keeps it). Never back. */
+    fun dismissAutoSortNote() {
+        lastAutoSortLocked = 0
+        _state.update { it.copy(autoSortLocked = 0) }
+        homePrefs(app).edit { remove(KEY_AUTO_SORT_NOTE) }
+    }
+
+    /**
+     * The calm offer on home now ([chooseOffer]): it keeps its place until answered or put away.
+     * Kept for the process, so coming back to home (or a rotation) doesn't swap it for another.
+     */
+    internal var offerShowing: HomeOffer?
+        get() = lastOfferShowing
+        set(value) { lastOfferShowing = value }
 
     // ---- Review ------------------------------------------------------------------------------
 
@@ -230,7 +282,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
             // Said only when something went.
             if (oldAttempts.isNotEmpty() || oldGaps.isNotEmpty()) {
-                BioKeyMessages.show(app.getString(R.string.home_cleared), Icons.Default.Delete, actionLabel = app.getString(R.string.common_undo)) {
+                BioKeyMessages.show(app.getString(R.string.home_cleared), Icons.Rounded.Delete, actionLabel = app.getString(R.string.common_undo)) {
                     UnlockAttempts.restore(app, oldAttempts)
                     ProtectionGaps.restore(app, oldGaps)
                 }
@@ -242,6 +294,25 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 /** The home screen's own small memory: cards the owner put away. */
 internal fun homePrefs(context: Context) = context.getSharedPreferences("biokey_home", Context.MODE_PRIVATE)
 internal const val KEY_LOCK_SETTINGS_DISMISSED = "lock_settings_dismissed"
+/** Setup was shown: home's first auto-sort pass after it is told ([HomeViewModel.autoSortPassed]). */
+internal const val KEY_AUTO_SORT_NOTE_PENDING = "auto_sort_note_pending"
+/** How many apps that pass locked, while its card is still to be seen. */
+internal const val KEY_AUTO_SORT_NOTE = "auto_sort_note"
+@Volatile internal var lastAutoSortLocked: Int? = null
+/** [HomeViewModel.offerShowing], for the process. */
+@Volatile internal var lastOfferShowing: HomeOffer? = null
+
+/**
+ * Setup is showing (first run, or after BioKey's storage was cleared, which empties these
+ * preferences too): the next auto-sort pass on home is the one setup said would come.
+ */
+internal fun markAutoSortNotePending(context: Context) {
+    val prefs = homePrefs(context)
+    if (!prefs.getBoolean(KEY_AUTO_SORT_NOTE_PENDING, false)) prefs.edit { putBoolean(KEY_AUTO_SORT_NOTE_PENDING, true) }
+}
+
+internal fun autoSortNotePending(context: Context) = homePrefs(context).getBoolean(KEY_AUTO_SORT_NOTE_PENDING, false)
+
 /** [KEY_LOCK_SETTINGS_DISMISSED] as last read in this process: home's first frame, before it reads again. */
 @Volatile internal var lastLockSettingsDismissed: Boolean? = null
 /** Whether BioKey's alert channels were muted, and its reminders stopped, as last read: home's first frame. */

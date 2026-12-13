@@ -53,7 +53,7 @@ class PhoneLockRelockTest {
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().clear().commit()
         SecurityVault.resetForTests()
-        LockStateTracker.lockAll()
+        LockStateTracker.resetForTests()
         LockScreenActivity.forgetResumeForTests()
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
@@ -90,6 +90,21 @@ class PhoneLockRelockTest {
         LockStateTracker.onAppUnlocked(x)
         LockStateTracker.onScreenTurnedOff(phoneLocked = null)
         assertFalse(LockStateTracker.isAppUnlocked(x, mode))
+    }
+
+    @Test
+    fun thePhoneLockedWithTheScreenIsntSeenLockingAgainAsTheScreenComesBack() {
+        LockStateTracker.onScreenTurnedOff(phoneLocked = true)
+        // The first look as the screen wakes on the keyguard: nothing new, so no second end of
+        // every session (which would void a prompt already up over the keyguard, and have the
+        // engines take whatever just opened there for an app left on screen).
+        val generation = LockStateTracker.lockGeneration()
+        LockStateTracker.onDeviceLockState(true)
+        assertEquals(generation, LockStateTracker.lockGeneration())
+        // Unlocked, and locked again with the screen on (Lockdown): that is a lock.
+        LockStateTracker.onDeviceLockState(false)
+        LockStateTracker.onDeviceLockState(true)
+        assertEquals(generation + 1, LockStateTracker.lockGeneration())
     }
 
     @Test

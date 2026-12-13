@@ -5,17 +5,19 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.edit
+import com.android.BioKey.core.BioKeyExecutors
+import com.android.BioKey.core.data.AppText
 import com.android.BioKey.core.security.TrustedClock
 import com.android.BioKey.core.security.UnlockAttempts
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import com.android.BioKey.core.bestEffort
 
 /**
  * A short on-phone log of BioKey's own lock decisions: which locked apps it locked or unlocked,
@@ -55,7 +57,7 @@ object DiagnosticLog {
     private val entries = ArrayDeque<Entry>()
     /** How many entries have been logged so far: the newest one's number. Under the entries lock. */
     private var logged = 0L
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-diagnostics").apply { isDaemon = true } }
+    private val io = BioKeyExecutors.singleLane("biokey-diagnostics")
     @Volatile private var file: File? = null
     @Volatile private var enabled = true
     /** Only touched on [io]. */
@@ -80,9 +82,10 @@ object DiagnosticLog {
      * on/off setting is read (on the log's own thread), entries stay in memory only.
      */
     fun init(context: Context) {
-        val f = File(context.filesDir, FILE_NAME)
+        val app = context.applicationContext
         io.execute {
-            val count = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
+            val f = File(app.filesDir, FILE_NAME)
+            val count = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, 0)
             // Set and patched under the entries' lock, which log() stamps under: no entry logged
             // meanwhile can miss both.
             synchronized(entries) {
@@ -90,7 +93,7 @@ object DiagnosticLog {
                 // Logged before this was known (this process's start): they're from this boot.
                 for (i in entries.indices) if (entries[i].boot == -1 && entries[i].elapsed > 0L) entries[i] = entries[i].copy(boot = count)
             }
-            enabled = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, true)
+            enabled = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, true)
             val saved = runCatching {
                 if (!f.exists()) emptyList() else f.readLines().mapNotNull(::parse)
             }.getOrDefault(emptyList())
@@ -123,7 +126,7 @@ object DiagnosticLog {
         val since = SystemClock.elapsedRealtime()
         val entry: Entry
         synchronized(entries) {
-            entry = Entry(at, text.replace('\n', ' '), since, boot, net)
+            entry = Entry(at, AppText.cleanLog(text), since, boot, net)
             entries.addLast(entry)
             while (entries.size > MAX_ENTRIES) entries.removeFirst()
             val number = ++logged
@@ -136,7 +139,7 @@ object DiagnosticLog {
                 if (oldestInFile?.let { isOld(it) } == true || linesInFile >= REWRITE_AT_LINES) {
                     rewrite()
                 } else {
-                    runCatching { f.appendText(line(entry)) }
+                    bestEffort { f.appendText(line(entry)) }
                     linesInFile++
                     written = number
                     if (oldestInFile == null) oldestInFile = entry
@@ -157,6 +160,17 @@ object DiagnosticLog {
         return kept
     }
 
+    /** Number of non-expired entries currently kept, without allocating a snapshot list. */
+    fun count(): Int {
+        val age = ageing()
+        val size = synchronized(entries) {
+            entries.removeAll { isOld(it, age) }
+            entries.size
+        }
+        if (oldestInFile?.let { isOld(it, age) } == true) io.execute { if (oldestInFile?.let { isOld(it) } == true) rewrite() }
+        return size
+    }
+
     fun clear() {
         synchronized(entries) { entries.clear() }
         io.execute(::rewrite)
@@ -169,15 +183,35 @@ object DiagnosticLog {
         if (on) log("Diagnostic log turned on") else clear()
     }
 
+    /** Formats Android release, major/minor SDK level, and preview SDK for the report header. */
+    internal fun formatAndroidVersion(
+        releaseOrCodename: String,
+        sdkInt: Int,
+        sdkIntFull: Int = 0,
+        previewSdkInt: Int = 0
+    ): String {
+        val minor = if (sdkInt >= Build.VERSION_CODES.BAKLAVA && sdkIntFull > 0) sdkIntFull % 100_000 else 0
+        val api = if (minor > 0) "$sdkInt.$minor" else "$sdkInt"
+        val preview = if (previewSdkInt > 0) ", preview $previewSdkInt" else ""
+        return "Android $releaseOrCodename (API $api$preview)"
+    }
+
     /** The whole log as text for sharing, newest last, with what's needed to read it. */
     fun report(context: Context, engine: String): String {
         val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
         val version = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" }
         }.getOrDefault("?")
+        val sdkFull = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) Build.VERSION.SDK_INT_FULL else 0
+        val androidLabel = formatAndroidVersion(
+            releaseOrCodename = Build.VERSION.RELEASE_OR_CODENAME,
+            sdkInt = Build.VERSION.SDK_INT,
+            sdkIntFull = sdkFull,
+            previewSdkInt = Build.VERSION.PREVIEW_SDK_INT
+        )
         return buildString {
             appendLine("BioKey diagnostic log")
-            appendLine("BioKey $version · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("BioKey $version · $androidLabel · ${Build.MANUFACTURER} ${Build.MODEL}")
             appendLine("Engine: $engine")
             appendLine()
             for (e in entries()) appendLine("${time.format(Date(e.at))}  ${e.text}")
@@ -230,7 +264,7 @@ object DiagnosticLog {
     /** Writes [kept], every entry up to number [through], over the file. On [io], outside the entries lock. */
     private fun write(kept: List<Entry>, through: Long) {
         val f = file ?: return
-        runCatching { f.writeText(kept.joinToString("", transform = ::line)) }
+        bestEffort { f.writeText(kept.joinToString("", transform = ::line)) }
         linesInFile = kept.size
         written = through
         oldestInFile = kept.firstOrNull()

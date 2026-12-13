@@ -2,6 +2,7 @@ package com.android.BioKey.ui.security
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import android.util.Log
 import android.view.KeyEvent
@@ -23,6 +24,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import com.android.BioKey.BuildConfig
 import com.android.BioKey.core.security.LockStateTracker
 import java.io.File
+import com.android.BioKey.core.bestEffort
 
 /**
  * Window protection and anti-tapjacking utilities.
@@ -48,16 +50,22 @@ object WindowProtection {
     fun applyWindowProtections(activity: Activity) {
         val window = activity.window
         window.addFlags(secureFlag(activity))
-        try {
-            window.setHideOverlayWindows(true)
-        } catch (e: Exception) {
-            Log.w(TAG, "setHideOverlayWindows failed: ${e.message}")
-        }
+        hideOtherOverlays(window, true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             activity.setRecentsScreenshotEnabled(false)
         }
         window.decorView.filterTouchesWhenObscured = true
+        window.decorView.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
         hideFromNonToolAccessibilityServices(window.decorView)
+    }
+
+    /** Whether other apps' overlays are hidden while [window] is visible (needs HIDE_OVERLAY_WINDOWS). */
+    fun hideOtherOverlays(window: Window, hide: Boolean) {
+        try {
+            window.setHideOverlayWindows(hide)
+        } catch (e: Exception) {
+            Log.w(TAG, "setHideOverlayWindows failed: ${e.message}")
+        }
     }
 
     /**
@@ -99,16 +107,24 @@ object WindowProtection {
      * reach the activity's own window), and screen readers' too ([countAccessibilityInteractions]).
      * Returns how to stop.
      */
-    internal fun countOwnerInteractions(window: Window): () -> Unit {
+    internal fun countOwnerInteractions(
+        window: Window,
+        enforceOwnerSession: () -> Boolean = { false }
+    ): () -> Unit {
         val original = window.callback ?: return {}
         val counting = object : Window.Callback by original {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) LockStateTracker.onOwnAppInteraction()
+                if (isMotionEventObscured(event)) return true
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    val active = LockStateTracker.onOwnAppInteraction()
+                    if (!active && enforceOwnerSession()) return true
+                }
                 return original.dispatchTouchEvent(event)
             }
 
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                LockStateTracker.onOwnAppInteraction()
+                val active = LockStateTracker.onOwnAppInteraction()
+                if (!active && enforceOwnerSession()) return true
                 return original.dispatchKeyEvent(event)
             }
 
@@ -168,11 +184,25 @@ fun ProtectDialogWindow() {
         val window = (view.parent as? DialogWindowProvider)?.window
         window?.let {
             it.addFlags(WindowProtection.secureFlag(view.context))
-            runCatching { it.setHideOverlayWindows(true) }
+            bestEffort { it.setHideOverlayWindows(true) }
             it.decorView.filterTouchesWhenObscured = true
+            it.decorView.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
             WindowProtection.hideFromNonToolAccessibilityServices(it.decorView)
         }
-        val stopCounting = window?.let(WindowProtection::countOwnerInteractions)
+        val hostActivity = view.context.findActivity()
+        val appContext = view.context.applicationContext
+        val stopCounting = window?.let {
+            WindowProtection.countOwnerInteractions(it) {
+                hostActivity is com.android.BioKey.feature.main.MainActivity &&
+                    com.android.BioKey.core.security.SecurityVault.getInstance(appContext).isSetupCompleted()
+            }
+        }
         onDispose { stopCounting?.invoke() }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

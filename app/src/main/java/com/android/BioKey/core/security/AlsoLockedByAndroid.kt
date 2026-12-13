@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Locked apps that Android's own App lock (Android 17 QPR3 and later) was seen locking too, for
- * home and Settings to say "Also locked by Android". BioKey can't ask Android which apps it locks
+ * home to say "Also locked by Android". BioKey can't ask Android which apps it locks
  * (that needs LOCK_APPS); the accessibility engine sees its cover come up for an app, and notes it
  * here ([note]). Only apps BioKey locks itself, as the diagnostic log names only those.
  *
@@ -47,8 +47,48 @@ object AlsoLockedByAndroid {
             if (loaded) return
             seenAt.clear()
             for ((pkg, at) in prefs(context).all) if (at is Long) seenAt[pkg] = at
+            // Forgotten on the phone as well as on screen.
+            if (dropForgotten(clock())) write(context)
             loaded = true
             publishLocked()
+        }
+    }
+
+    /**
+     * Forgets what has aged past [FORGET_AFTER_MS] since it was last looked at: nothing else does
+     * while BioKey's process lives on (an engine keeps it for weeks) and Android's App lock
+     * shows it no prompt. Asked at each unlock of the phone and as BioKey's own screen comes up,
+     * off the main thread.
+     */
+    fun refresh(context: Context) {
+        load(context)
+        synchronized(lock) {
+            if (dropForgotten(clock())) {
+                write(context)
+                publishLocked()
+            }
+        }
+    }
+
+    /** Tests: as a new process finds it, with what is on the phone still to read ([load]). */
+    @VisibleForTesting
+    internal fun forgetLoadedForTests() {
+        synchronized(lock) {
+            loaded = false
+            seenAt.clear()
+            _apps.value = emptySet()
+        }
+    }
+
+    /** Drops every app not seen locked by Android for [FORGET_AFTER_MS]. True if any went. Under [lock]. */
+    private fun dropForgotten(now: Long): Boolean = seenAt.values.removeAll { now - it >= FORGET_AFTER_MS }
+
+    /** Writes what's kept. Under [lock]. */
+    private fun write(context: Context) {
+        val kept = HashMap(seenAt)
+        prefs(context).edit {
+            clear()
+            for ((p, at) in kept) putLong(p, at)
         }
     }
 
@@ -60,17 +100,14 @@ object AlsoLockedByAndroid {
             val before = seenAt.put(pkg, now)
             // Seen moments ago already: nothing worth a write.
             if (before != null && now - before in 0 until 60_000L) return
+            dropForgotten(now)
             while (seenAt.size > MAX_KEPT) seenAt.remove(seenAt.minBy { it.value }.key)
-            val kept = HashMap(seenAt)
-            prefs(context).edit {
-                clear()
-                for ((p, at) in kept) putLong(p, at)
-            }
+            write(context)
             publishLocked()
         }
     }
 
-    /** Forgets everything (BioKey's storage cleared from inside, tests). */
+    /** Tests: forgets everything. */
     @VisibleForTesting
     internal fun clear(context: Context) {
         synchronized(lock) {

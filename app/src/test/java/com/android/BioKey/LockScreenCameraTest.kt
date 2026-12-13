@@ -56,7 +56,7 @@ class LockScreenCameraTest {
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().clear().commit()
         SecurityVault.resetForTests()
-        LockStateTracker.lockAll()
+        LockStateTracker.resetForTests()
         LockScreenActivity.forgetResumeForTests()
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
@@ -64,6 +64,13 @@ class LockScreenCameraTest {
         DiagnosticLog.clear()
         val secure = ComponentName(camera, secureScreen)
         shadowOf(context.packageManager).apply {
+            installPackage(android.content.pm.PackageInfo().apply {
+                packageName = camera
+                applicationInfo = android.content.pm.ApplicationInfo().apply {
+                    packageName = camera
+                    flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                }
+            })
             addActivityIfNotPresent(secure)
             addIntentFilterForActivity(secure, IntentFilter(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE).apply { addCategory(Intent.CATEGORY_DEFAULT) })
         }
@@ -186,6 +193,44 @@ class LockScreenCameraTest {
     }
 
     @Test
+    fun lockAllOverTheKeyguardLeavesTheLockScreenCameraAlone() {
+        cameraOpensOverTheKeyguard()
+        assertEquals(emptyList<String>(), covered())
+        // "Lock all" from the tile, or a pause running out, with the camera open there.
+        LockStateTracker.lockAll(reason = "test")
+        idle(1_000)
+        assertEquals(emptyList<String>(), covered())
+        assertTrue(lockScreensStarted().isEmpty())
+    }
+
+    @Test
+    fun aPauseEndingWithTheLockScreenCameraOpenLeavesItAlone() {
+        // Opened over the lock screen while protection was paused (nothing was locked, so nothing
+        // was noted of it); the pause ends, and every session with it.
+        val vault = SecurityVault.getInstance(context)
+        vault.pauseProtection(null)
+        idle()
+        cameraOpensOverTheKeyguard()
+        assertEquals(emptyList<String>(), covered())
+        vault.resumeProtection()
+        idle(1_000)
+        assertEquals(emptyList<String>(), covered())
+        assertTrue(lockScreensStarted().isEmpty())
+    }
+
+    @Test
+    fun lockAllOverACameraThatIsntLockedSaysNothingOfIt() {
+        // The diagnostic log names only locked apps.
+        vault.setAppLock(camera, false)
+        idle()
+        cameraOpensOverTheKeyguard()
+        LockStateTracker.lockAll(reason = "test")
+        idle(1_000)
+        assertEquals(emptyList<String>(), DiagnosticLog.entries().map { it.text }.filter { camera in it })
+        assertTrue(lockScreensStarted().isEmpty())
+    }
+
+    @Test
     fun anotherScreenOfTheCameraAppOverTheKeyguardIsCovered() {
         onScreen(appWindow(2, camera), keyguardWindow())
         windowEvent(camera, "$camera.SettingsActivity", wait = 1_500)
@@ -232,5 +277,29 @@ class LockScreenCameraTest {
         windowEvent(camera, "$camera.MainActivity", wait = 1_500)
         assertEquals(listOf("Covered $camera (opened behind the keyguard)"), covered())
         assertTrue(lockScreensStarted().all { it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) })
+    }
+
+    @Test
+    fun aDownloadedAppClaimingTheCameraIntentIsStillCoveredOverTheKeyguard() {
+        val impostor = "com.example.impostorcam"
+        val impostorScreen = "$impostor.SecureReviewActivity"
+        vault.setAppLock(impostor, true)
+        shadowOf(context.packageManager).apply {
+            installPackage(android.content.pm.PackageInfo().apply {
+                packageName = impostor
+                applicationInfo = android.content.pm.ApplicationInfo().apply { packageName = impostor }
+            })
+            val comp = ComponentName(impostor, impostorScreen)
+            addActivityIfNotPresent(comp)
+            addIntentFilterForActivity(comp, IntentFilter("android.provider.action.REVIEW_SECURE").apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+                addDataType("image/*")
+            })
+        }
+        ForegroundRules.resetSystemLists()
+        onScreen(appWindow(2, impostor), keyguardWindow())
+        windowEvent(impostor, impostorScreen, wait = 1_500)
+        val logs = DiagnosticLog.entries().map { it.text }
+        assertTrue(logs.toString(), logs.any { it.startsWith("Covered $impostor ") })
     }
 }

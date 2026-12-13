@@ -136,11 +136,22 @@ class Emulator:
     def sh(self, command, check=True, timeout=60):
         return self.adb("shell", command, check=check, timeout=timeout)
 
+    def in_use(self):
+        """Whether adb already lists this serial: an emulator left by an earlier run, or one of the user's own."""
+        out = subprocess.run([ADB, "devices"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=30).stdout
+        return any(line.split()[0] == self.serial for line in out.splitlines()[1:] if line.strip())
+
     def boot(self):
-        logfile = open(os.path.join(ROOT, "tools", "out", f"{self.avd}.emulator.log"), "w")
-        self.proc = subprocess.Popen([EMULATOR, "-avd", self.avd, "-port", str(self.port), "-no-window", "-no-audio",
-                                      "-no-boot-anim", "-no-snapshot", "-wipe-data", "-gpu", "swiftshader_indirect"],
-                                     stdout=logfile, stderr=subprocess.STDOUT)
+        # Every command goes to this serial: another emulator already on it would be set up (its
+        # PIN, fingerprint and settings changed) and then killed in this one's place.
+        if self.in_use():
+            raise RuntimeError(f"{self.serial} is already in use (an earlier run's emulator, or one of yours): "
+                               "stop it first")
+        with open(os.path.join(ROOT, "tools", "out", f"{self.avd}.emulator.log"), "w", encoding="utf-8") as logfile:
+            self.proc = subprocess.Popen([EMULATOR, "-avd", self.avd, "-port", str(self.port), "-no-window", "-no-audio",
+                                          "-no-boot-anim", "-no-snapshot", "-wipe-data", "-gpu", "swiftshader_indirect"],
+                                         stdout=logfile, stderr=subprocess.STDOUT)
         deadline = time.time() + 600
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -154,12 +165,18 @@ class Emulator:
         else:
             raise RuntimeError("didn't boot in 10 minutes")
         time.sleep(15)  # The home screen and the system's own first-boot work.
+        # What answered must be the emulator this run started, not another that took its port.
+        if self.proc.poll() is not None:
+            raise RuntimeError("the emulator quit while booting (see its log in tools/out)")
         self.sh("settings put system screen_off_timeout 1800000; svc power stayon true; input keyevent KEYCODE_WAKEUP; "
                 "wm dismiss-keyguard")
         ids = re.findall(r"^Display (\d+)", self.sh("dumpsys SurfaceFlinger --display-id"), re.M)
         self.display = f"-d {ids[0]}" if len(ids) > 1 else ""
 
     def kill(self):
+        # Only the emulator this run started, while it runs: never one that was on this serial before.
+        if self.proc is None or self.proc.poll() is not None:
+            return
         try:
             self.adb("emu", "kill", check=False, timeout=20)
         except Exception:
@@ -174,10 +191,14 @@ class Emulator:
     # UiAutomation suspends every other accessibility service, which BioKey reads as protection
     # stopping, and ends every session.
     def nodes(self):
+        ui_dump = "/data/local/tmp/biokey_gantlet_ui.xml"
         for _ in range(5):
-            self.sh("rm -f /sdcard/biokey_gantlet_ui.xml", check=False)
-            if "dumped to" in self.sh("uiautomator dump /sdcard/biokey_gantlet_ui.xml", check=False):
-                root = ET.fromstring(self.sh("cat /sdcard/biokey_gantlet_ui.xml"))
+            self.sh(f"rm -f {ui_dump}", check=False)
+            if "dumped to" in self.sh(f"uiautomator dump {ui_dump}", check=False):
+                try:
+                    root = ET.fromstring(self.sh(f"cat {ui_dump}"))
+                finally:
+                    self.sh(f"rm -f {ui_dump}", check=False)
                 return list(root.iter("node"))
             time.sleep(1)
         raise RuntimeError("uiautomator couldn't read the screen")
@@ -276,6 +297,7 @@ def set_up(emu):
     accessibility(emu, True)
     emu.sh(f"am start -n {pkg}/com.android.BioKey.feature.main.MainActivity")
     time.sleep(4)
+    emu.tap_text(r"confirm and finish", wait=2.5)
     emu.finger()  # "Confirm it's you" finishes setup.
     time.sleep(3)
 
@@ -291,7 +313,7 @@ def set_up(emu):
         nodes = emu.nodes()
         if emu.find(r"search apps", nodes) is not None:
             break
-        if emu.find(r"verify it's you|touch the fingerprint sensor", nodes) is not None:
+        if emu.find(r"(confirm|verify) it.s you|touch the fingerprint sensor|unlock biokey", nodes) is not None:
             emu.finger()
         elif emu.tap_text(r"unlock", wait=2.5):
             emu.finger()
@@ -303,7 +325,8 @@ def set_up(emu):
     time.sleep(1)
     emu.sh("input text Gantlet")
     time.sleep(1)
-    emu.sh("input keyevent KEYCODE_BACK")  # The keyboard goes; taps reach the list.
+    if "mInputShown=true" in emu.sh("dumpsys input_method", check=False):
+        emu.sh("input keyevent KEYCODE_BACK")  # The keyboard goes; taps reach the list.
     time.sleep(1.5)
     # Which targets are locked is read from BioKey's own settings (the debug build lets run-as read
     # them): a switch's state doesn't always reach uiautomator (Android 17 reports BioKey's as not

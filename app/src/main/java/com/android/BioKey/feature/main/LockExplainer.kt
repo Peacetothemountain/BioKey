@@ -16,7 +16,7 @@ import com.android.BioKey.feature.lock.ForegroundRules
 /**
  * What locking an app does and doesn't do, said honestly the first time the owner locks it by hand
  * (and again from its options): a lock covers the app, not its data. Like Android's own App lock
- * sheet, it says what still shows (notifications without the shield, its home-screen widgets),
+ * sheet, it says what still shows (its notifications, its home-screen widgets),
  * that assistants and apps given access keep it, and, for a gallery, a files app or the messaging
  * app, which other apps can read the same photos, files or messages.
  *
@@ -60,7 +60,7 @@ internal object LockExplainer {
     /** Everything the sheet says about one app. */
     data class Explanation(
         val packageName: String,
-        /** Android's words for how it opens now, or BioKey's own. */
+        /** How it opens as BioKey is set now ([opensWith]). */
         val howItOpens: String,
         val hasWidgets: Boolean,
         val dataKind: DataKind?,
@@ -70,7 +70,7 @@ internal object LockExplainer {
 
     private const val KEY_EXPLAINED = "lock_explained"
     private const val KEY_OFF = "lock_explain_off"
-    /** Apps remembered as explained, at most: the oldest are forgotten (and may be explained once more). */
+    /** Apps remembered as explained, at most: past that, one or another is forgotten (and may be explained once more). */
     private const val MAX_EXPLAINED = 300
 
     /** Whether to explain [pkg] as it's locked by hand: not explained before, and not switched off. */
@@ -127,12 +127,20 @@ internal object LockExplainer {
         }
         return Explanation(
             packageName = app.packageName,
-            howItOpens = UnlockMethods.howLockedAppsOpen(context, context.getString(R.string.explain_opens_fallback)),
+            howItOpens = opensWith(context),
             hasWidgets = hasWidgets(context, app),
             dataKind = kind,
             otherApps = others
         )
     }
+
+    /**
+     * "Opening it asks for your face or fingerprint, or your passphrase": BioKey's own sentence,
+     * from how it is set right now ([UnlockMethods.asksFor]), never Android's prompt line, which
+     * names the screen lock even under "Face or fingerprint only" and never the passphrase. Reads
+     * BioKey's settings and asks Android about the sensors: once per sheet, not every frame.
+     */
+    fun opensWith(context: Context): String = context.getString(R.string.explain_opens, UnlockMethods.asksFor(context))
 
     /**
      * Whose data [pkg] is the home of, as Android's own App lock decides it: the phone's SMS app

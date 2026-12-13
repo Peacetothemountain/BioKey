@@ -37,15 +37,18 @@ class ProtectionGapsTest {
     private var sinceBoot = 50_000_000L
     private var boot = 7
     private var exits = listOf<Pair<Long, Int>>()
+    private var startedStopped = false
 
     @Before
     fun reset() {
+        BioKeyApplication.awaitInitForTests()
         context.getSharedPreferences("biokey_protection_gaps", Context.MODE_PRIVATE).edit().clear().commit()
         ProtectionGaps.resetForTests()
         ProtectionGaps.clock = { now }
         ProtectionGaps.elapsed = { sinceBoot }
         ProtectionGaps.bootCount = { boot }
         ProtectionGaps.exits = { exits }
+        ProtectionGaps.startedAfterForceStop = { startedStopped }
         ProtectionGaps.updatedAt = { 0L }
         ProtectionGaps.wallNow = { now }
         // A test's storage counts as new unless a test says otherwise.
@@ -59,10 +62,9 @@ class ProtectionGapsTest {
 
     @After
     fun restore() {
-        ProtectionGaps.storageFromBefore = { true }
-        ProtectionGaps.sdk = { android.os.Build.VERSION.SDK_INT }
-        ProtectionGaps.clock = System::currentTimeMillis
+        TestClocks.restore()
         ProtectionGaps.resetForTests()
+        UnlockAttempts.resetForTests()
     }
 
     private val gaps get() = ProtectionGaps.gaps.value
@@ -337,6 +339,39 @@ class ProtectionGapsTest {
     }
 
     @Test
+    fun aRecordThatCantBeClearedIsNotPushedOutByNewOnesOnceSeen() {
+        // A fingerprint was added; the owner has seen the record. It stays its full time, whatever
+        // is recorded after it: twenty-five other changes mustn't be a way to make it go.
+        ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.BIOMETRICS_CHANGED)
+        UnlockAttempts.markSeen(context)
+        repeat(25) { ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, ProtectionGaps.Change.LOCK_OFF.encode("App $it")) }
+        assertEquals(1, gaps.count { it.kind == ProtectionGaps.Kind.BIOMETRICS_CHANGED })
+        assertEquals("every unseen one is still there too", 25, gaps.count { it.kind == ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK })
+    }
+
+    @Test
+    fun theSameChangeOverAndOverDoesNotFillTheList() {
+        // One switch flipped again and again: a few records of it are kept apart, then the latest
+        // just moves on to now. Other records aren't pushed out to make room for it.
+        val notes = ProtectionGaps.Change.LOCK_OFF.encode("Notes")
+        ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, ProtectionGaps.Change.PAUSED.encode())
+        var last = 0L
+        repeat(40) {
+            pass(1_000L)
+            last = ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, notes)!!
+        }
+        val same = gaps.filter { it.detail == notes }
+        assertEquals(5, same.size)
+        assertEquals("the latest of them is the one moved on", last, same.maxOf { it.seq })
+        assertEquals("and says when it last happened", gaps.maxOf { it.to }, same.maxOf { it.to })
+        assertEquals(1, gaps.count { it.detail == ProtectionGaps.Change.PAUSED.encode() })
+        // Seen, the next one is new again.
+        UnlockAttempts.markSeen(context)
+        ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, notes)
+        assertEquals(6, gaps.count { it.detail == notes })
+    }
+
+    @Test
     fun clearCanBeUndone() {
         ProtectionGaps.onEngineDown(context)
         pass(5 * 60_000L)
@@ -559,5 +594,158 @@ class ProtectionGapsTest {
         SecurityVault.getInstance(context).setSetupCompletedSync(true)
         ProtectionAlerts.resumeStorageClearedReminders(context)
         assertTrue(scheduler.allPendingJobs.isEmpty())
+    }
+
+    /** BioKey's process ends and a new one starts, with what was on disk. */
+    private fun newProcess(afterForceStop: Boolean) {
+        startedStopped = afterForceStop
+        ProtectionGaps.resetForTests()
+    }
+
+    @Test
+    fun aForceStopTheRestartForgotIsStillAGap() {
+        pass(60_000L)
+        // Force-stopped, then the phone restarted: Android's record of the stop went with it.
+        boot++
+        sinceBoot = 30_000L
+        pass(5 * 60_000L)
+        newProcess(afterForceStop = true)
+        ProtectionGaps.onEngineUp(context)
+        val gap = gaps.single()
+        assertEquals(ProtectionGaps.Kind.FORCE_STOPPED, gap.kind)
+        assertEquals(ProtectionGaps.RESTARTED, gap.detail)
+        assertTrue(gap.unknownStart)
+        assertEquals(now, gap.to)
+    }
+
+    @Test
+    fun aForceStopTheRestartForgotIsCountedOnce() {
+        newProcess(afterForceStop = true)
+        ProtectionGaps.onEngineUp(context)
+        pass(60_000L)
+        ProtectionGaps.onEngineUp(context)
+        assertEquals(1, gaps.size)
+    }
+
+    @Test
+    fun aRestartWithoutAForceStopIsNoGap() {
+        boot++
+        newProcess(afterForceStop = false)
+        ProtectionGaps.onEngineUp(context)
+        assertTrue(gaps.isEmpty())
+    }
+
+    @Test
+    fun aForceStopAndreopenedAtOnceIsNoGapEitherWay() {
+        // Its exit is there, too short to count: the stopped start says nothing more.
+        pass(60_000L)
+        exits = listOf(now to ApplicationExitInfo.REASON_USER_REQUESTED)
+        pass(3_000L)
+        newProcess(afterForceStop = true)
+        ProtectionGaps.onEngineUp(context)
+        assertTrue(gaps.isEmpty())
+    }
+
+    @Test
+    fun aNewInstallSetUpInThisProcessIsNoGap() {
+        // A new install starts stopped too, before it's set up.
+        SecurityVault.getInstance(context).setSetupCompletedSync(false)
+        newProcess(afterForceStop = true)
+        ProtectionGaps.noteStart(context)
+        SecurityVault.getInstance(context).setSetupCompletedSync(true)
+        ProtectionGaps.onEngineUp(context)
+        assertTrue(gaps.isEmpty())
+    }
+
+    @Test
+    fun aNewInstallSetUpBeforeItsStartWasLookedAtIsNoGap() {
+        // Set up, and only then does the first engine start (compatibility mode): setting up
+        // itself says this process's stopped start was a new install's.
+        SecurityVault.getInstance(context).setSetupCompletedSync(false)
+        newProcess(afterForceStop = true)
+        SecurityVault.getInstance(context).setSetupCompletedSync(true)
+        ProtectionGaps.onSetUp(context)
+        ProtectionGaps.recorder.submit {}.get()
+        ProtectionGaps.onEngineUp(context)
+        assertTrue(gaps.isEmpty())
+    }
+
+    @Test
+    fun aStoppedStartIsRememberedUntilAnEngineRunsInALaterProcess() {
+        // Opened after the force stop and the restart, with the accessibility service still off
+        // (a force stop switches it off), then closed again before it was switched back on.
+        newProcess(afterForceStop = true)
+        ProtectionGaps.noteStart(context)
+        assertTrue(gaps.isEmpty())
+        newProcess(afterForceStop = false)
+        ProtectionGaps.noteStart(context)
+        pass(60_000L)
+        ProtectionGaps.onEngineUp(context)
+        val gap = gaps.single()
+        assertEquals(ProtectionGaps.RESTARTED, gap.detail)
+        assertTrue(gap.unknownStart)
+        // Told once: the note went with the record.
+        newProcess(afterForceStop = false)
+        ProtectionGaps.onEngineUp(context)
+        assertEquals(1, gaps.size)
+    }
+
+    @Test
+    fun aClearingStillToRecordIsToldAsAClearingOnly() {
+        // Cleared, set up again with no engine yet, then started stopped once more: one record.
+        clearedStorage()
+        exits = listOf(now - 60_000L to ApplicationExitInfo.REASON_USER_REQUESTED)
+        ProtectionGaps.checkStorageCleared(context)
+        SecurityVault.getInstance(context).setSetupCompletedSync(true)
+        newProcess(afterForceStop = true)
+        ProtectionGaps.noteStart(context)
+        ProtectionGaps.onEngineUp(context)
+        assertEquals(ProtectionGaps.Kind.DATA_CLEARED, gaps.single().kind)
+    }
+
+    @Test
+    fun switchedOffIsToldAsSwitchedOffNotAsARestartedStop() {
+        pass(60_000L)
+        ProtectionGaps.onEngineDown(context)
+        boot++
+        pass(5 * 60_000L)
+        newProcess(afterForceStop = true)
+        ProtectionGaps.onEngineUp(context)
+        assertEquals(ProtectionGaps.Kind.SWITCHED_OFF, gaps.single().kind)
+    }
+
+    @Test
+    fun aStateRecordedOnceIsRecordedAgainOnceItHasPassedAndComeBack() {
+        // BioKey's process runs for weeks: face and fingerprint switched off for apps a second
+        // time, after they were usable again, is as much news as the first.
+        val off = ProtectionGaps.Change.BIOMETRIC_OFF_FOR_APPS
+        fun recorded() = ProtectionGaps.gaps.value.count { it.detail == off.encode() }
+        ProtectionGaps.recordOncePerProcess(context, off)
+        ProtectionGaps.recordOncePerProcess(context, off)
+        assertEquals("a state, not each prompt it affects", 1, recorded())
+        ProtectionGaps.passed(off, ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE)
+        ProtectionGaps.recordOncePerProcess(context, off)
+        assertEquals(2, recorded())
+    }
+    @Test
+    fun aStateRecordNeverEndsBeforeItBegan() {
+        val seq = ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.BIOMETRICS_CHANGED)!!
+        // The trusted clock steps back a minute as it moves onto the network's time.
+        now -= 60_000L
+        ProtectionGaps.endEvent(context, seq)
+        val gap = gaps.single { it.seq == seq }
+        assertTrue("Ends at or after it began", gap.to >= gap.from)
+    }
+
+    @Test
+    fun theOrderOfRecordsCarriesOnPastACountLostAtAKill() {
+        val first = ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.BIOMETRICS_CHANGED)!!
+        // Killed before the shared count reached the disk (it's saved in the background).
+        context.getSharedPreferences("biokey_unlock_attempts", Context.MODE_PRIVATE).edit().putLong("seq", 0L).commit()
+        UnlockAttempts.resetForTests()
+        ProtectionGaps.resetForTests()
+        pass(1_000L)
+        val next = ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.BIOMETRICS_REMOVED)!!
+        assertTrue("A new record never takes a number already used ($next after $first)", next > first)
     }
 }

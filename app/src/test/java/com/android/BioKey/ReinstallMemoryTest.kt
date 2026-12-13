@@ -7,9 +7,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.test.core.app.ApplicationProvider
+import com.android.BioKey.core.security.AlsoLockedByAndroid
 import com.android.BioKey.core.security.NewAppSuggestions
 import com.android.BioKey.core.security.ReinstallMemory
 import com.android.BioKey.core.security.SecurityVault
+import com.android.BioKey.core.security.UnlockAttempts
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,6 +47,8 @@ class ReinstallMemoryTest {
         ReinstallMemory.resetForTests(context)
         ReinstallMemory.signersOf = { _, pkg -> installed[pkg] }
         ReinstallMemory.now = { now }
+        // As on a phone that has the network's time: its records are aged by it.
+        ReinstallMemory.onNetworkTime = { true }
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         installed[bank] = setOf("aa11")
@@ -86,6 +90,48 @@ class ReinstallMemoryTest {
     }
 
     @Test
+    fun thePhonesDateSetAheadDoesNotMakeItForget() {
+        // No network time (airplane mode since a restart, or Android 12): the note is dated on the
+        // phone's own clock. Someone then sets the date ahead by more than 30 days and restarts
+        // BioKey, so its "now" starts from the new date.
+        ReinstallMemory.onNetworkTime = { false }
+        val boot = UnlockAttempts.bootCount
+        val elapsed = UnlockAttempts.elapsed
+        try {
+            UnlockAttempts.bootCount = { 7 }
+            UnlockAttempts.elapsed = { 1_000_000L }
+            lockThenUninstall()
+            now += 40L * 24 * 60 * 60_000
+            UnlockAttempts.elapsed = { 1_600_000L }
+            ReinstallMemory.prune(context)
+            assertEquals("Ten minutes later by the clock since boot: still remembered", listOf(bank), ReinstallMemory.rememberedPackages(context))
+            installed[bank] = setOf("aa11")
+            assertEquals(ReinstallMemory.Outcome.LOCKED_AGAIN, ReinstallMemory.onInstalled(context, bank))
+        } finally {
+            UnlockAttempts.bootCount = boot
+            UnlockAttempts.elapsed = elapsed
+        }
+    }
+
+    @Test
+    fun thirtyDaysOnTheClockSinceBootIsThirtyDays() {
+        // The same boot, and 31 days really gone by: forgotten, with or without the network's time.
+        ReinstallMemory.onNetworkTime = { false }
+        val boot = UnlockAttempts.bootCount
+        val elapsed = UnlockAttempts.elapsed
+        try {
+            UnlockAttempts.bootCount = { 7 }
+            UnlockAttempts.elapsed = { 1_000_000L }
+            lockThenUninstall()
+            UnlockAttempts.elapsed = { 1_000_000L + 31L * 24 * 60 * 60_000 }
+            assertTrue(ReinstallMemory.rememberedPackages(context).isEmpty())
+        } finally {
+            UnlockAttempts.bootCount = boot
+            UnlockAttempts.elapsed = elapsed
+        }
+    }
+
+    @Test
     fun signedBySomeoneElseItIsOfferedNotLocked() {
         lockThenUninstall()
         installed[bank] = setOf("ff99")
@@ -112,6 +158,48 @@ class ReinstallMemoryTest {
         installed[bank] = setOf("aa11")
         assertEquals(ReinstallMemory.Outcome.NOTHING, ReinstallMemory.onInstalled(context, bank))
         assertFalse(bank in vault.selectedAppsFlow.value)
+    }
+
+    @Test
+    fun afterThirtyDaysItIsGoneFromThePhoneAtTheNextUnlock() {
+        lockThenUninstall()
+        val kept = { context.getSharedPreferences("biokey_reinstall", Context.MODE_PRIVATE).getString("remembered", null).orEmpty() }
+        assertTrue(kept(), bank in kept())
+        // Within the month an unlock of the phone changes nothing.
+        now += ReinstallMemory.KEEP_MS - 1
+        ReinstallMemory.prune(context)
+        assertTrue(kept(), bank in kept())
+        // After it, no app need be installed or uninstalled for it to go: the next unlock does it.
+        now += 2
+        ReinstallMemory.prune(context)
+        assertFalse(kept(), bank in kept())
+    }
+
+    @Test
+    fun whatIsKeptThirtyDaysIsAgedEachTimeThePhoneIsUnlocked() {
+        // The phone being unlocked is heard of by BioKey's own receiver, which ages both lists
+        // on a thread of its own.
+        lockThenUninstall()
+        val start = System.currentTimeMillis()
+        val seen = context.getSharedPreferences("biokey_android_app_lock", Context.MODE_PRIVATE)
+        try {
+            AlsoLockedByAndroid.clear(context)
+            AlsoLockedByAndroid.clock = { start }
+            AlsoLockedByAndroid.note(context, bank)
+            now += ReinstallMemory.KEEP_MS + 1
+            AlsoLockedByAndroid.clock = { start + AlsoLockedByAndroid.FORGET_AFTER_MS + 1 }
+            context.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
+            val until = System.nanoTime() + 5_000_000_000L
+            val remembered = { context.getSharedPreferences("biokey_reinstall", Context.MODE_PRIVATE).getString("remembered", null).orEmpty() }
+            while (bank in remembered() || seen.all.isNotEmpty()) {
+                check(System.nanoTime() < until) { "Nothing was aged at the unlock: ${remembered()} ${seen.all}" }
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
+        } finally {
+            AlsoLockedByAndroid.clock = System::currentTimeMillis
+            AlsoLockedByAndroid.clear(context)
+        }
     }
 
     @Test
@@ -159,5 +247,20 @@ class ReinstallMemoryTest {
         } finally {
             NewAppSuggestions.setEnabled(context, true)
         }
+    }
+    @Test
+    fun anAppSwitchedOnInAProfileThatIsOffGoesBackToItAfterAReinstall() {
+        val profile = vault.createProfile("Money", "bank")
+        vault.setProfileEnabled(profile.id, false)
+        // Switched on, but its profile is off: not locked, and its certificate is noted all the same.
+        vault.moveAppToProfile(bank, profile.id)
+        assertFalse(vault.isAppLocked(bank))
+        ReinstallMemory.awaitNotesForTests()
+        installed.remove(bank)
+        ReinstallMemory.onUninstalled(context, bank)
+        vault.onPackageUninstalled(bank)
+        installed[bank] = setOf("aa11")
+        assertEquals(ReinstallMemory.Outcome.LOCKED_AGAIN, ReinstallMemory.onInstalled(context, bank))
+        assertTrue(bank in vault.profilesFlow.value.single { it.id == profile.id }.packages)
     }
 }

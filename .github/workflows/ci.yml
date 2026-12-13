@@ -6,8 +6,10 @@
 # name ends in -debugsigned.
 #
 # A push to any other branch is tested through its pull request: running on the push as well ran
-# everything twice. To test a branch without one, run this by hand (Actions, Run workflow). A
-# change to the documents alone (README.md, PRIVACY.md, LICENSE) builds nothing, so it runs nothing.
+# everything twice. To test a branch without one, run this by hand (Actions, Run workflow). A push
+# to main that changes documentation, the GitHub Pages site, or issue/PR templates alone builds
+# nothing, so it runs nothing; a pull request always runs, documents or not, because main requires
+# this workflow's "build" check, and a check that never reports would hold the pull request for good.
 #
 # Actions are pinned to full commit SHAs (Dependabot keeps them current), so a moved tag can't
 # change what runs.
@@ -16,9 +18,16 @@ name: Build and test
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', LICENSE]
+    paths-ignore:
+      - 'README.md'
+      - 'PRIVACY.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
   pull_request:
-    paths-ignore: ['**.md', LICENSE]
   workflow_dispatch:
 
 permissions:
@@ -39,28 +48,41 @@ jobs:
           # the build could read it.
           persist-credentials: false
 
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: |
+            21
+            17
 
       # Installs the SDK and accepts its licences, so Gradle can fetch compileSdk 37.2 itself.
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
 
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           # Fails the job if gradle-wrapper.jar isn't a genuine Gradle release.
           validate-wrappers: true
 
       # Robolectric downloads each Android version's jar from Maven Central the first time a test
       # asks for it, with no retry, so one dropped connection failed whole runs (AppLabelsTest,
-      # BrandArtTest... "MavenArtifactFetcher"). Kept between runs, they're downloaded once; a
-      # Robolectric update starts from the last run's jars and fetches only what's new.
+      # BrandArtTest... "MavenArtifactFetcher"). Kept between runs, they're downloaded once. Keyed
+      # on Robolectric's version and on the Android versions the tests ask for: another
+      # dependency's update reuses the same copy, a Robolectric update starts a fresh one rather
+      # than piling its jars onto the old version's, and a test on an Android version new to the
+      # tests saves its jar too (a cache found by its exact key is never saved again).
+      - name: Robolectric's version, and the Android versions the tests run on
+        id: robolectric
+        run: |
+          version=$(tr -d '\r' < gradle/libs.versions.toml | sed -n 's/^[[:space:]]*robolectric[[:space:]]*=[[:space:]]*"\([0-9A-Za-z._-]*\)".*/\1/p' | head -n 1)
+          test -n "$version"
+          sdks=$(grep -rhoE 'sdk[[:space:]]*=[[:space:]]*\[[^]]*\]' app/src/test | grep -oE '[0-9]+' | sort -un | paste -sd.)
+          test -n "$sdks"
+          printf 'key=%s-sdk.%s\n' "$version" "$sdks" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository/org/robolectric
-          key: robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
-          restore-keys: robolectric-
+          key: robolectric-${{ steps.robolectric.outputs.key }}
 
       # The lock screen's gantlet: the tests that stand between a release and a locked app being
       # sent Home, or shown, on some phone. Every screen size (phones, foldables' cover and main
@@ -74,9 +96,10 @@ jobs:
 
       - name: Device and emulator gantlet tools still run
         run: |
-          python3 -m py_compile tools/device_gantlet.py tools/emulator_gantlet.py
+          python3 -m py_compile tools/device_gantlet.py tools/emulator_gantlet.py tools/engine_cost.py
           python3 tools/device_gantlet.py --help > /dev/null
           python3 tools/emulator_gantlet.py --help > /dev/null
+          python3 tools/engine_cost.py --help > /dev/null
           ./gradlew -p tools/gantlet-targets assembleDebug --stacktrace
 
       # The rest of the unit tests (the gantlet's already passed, so they're left out) and the
@@ -86,11 +109,12 @@ jobs:
       # anywhere else still runs it.
       - name: Test, lint and build
         run: >-
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :baselineprofile:compileNonMinifiedReleaseKotlin
+          :app:assembleDebug :app:assembleRelease
           -Pbiokey.tests=others -Pbiokey.screenshots=true -Pbiokey.allowDebugSignedRelease=true
           -x lintVitalRelease --stacktrace
 
-      - name: Keep test reports, design screenshots and the R8 mapping
+      - name: Keep test reports and design screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -98,5 +122,4 @@ jobs:
           path: |
             app/build/reports/
             app/build/screenshots/
-            app/build/outputs/mapping/release/mapping.txt
           retention-days: 14

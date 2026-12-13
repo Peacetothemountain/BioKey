@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.LauncherApps
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.graphics.Rect
@@ -28,6 +29,7 @@ import com.android.BioKey.feature.lock.LockScreenActivity
 import com.android.BioKey.feature.lock.SystemAppLock
 import com.android.BioKey.feature.lock.SystemAppLockPrompt
 import java.time.Duration
+import java.util.concurrent.Executor
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +39,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
@@ -70,13 +73,20 @@ class SystemAppLockTest {
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().clear().commit()
         SecurityVault.resetForTests()
-        LockStateTracker.lockAll()
+        LockStateTracker.resetForTests()
         LockScreenActivity.forgetResumeForTests()
         AlsoLockedByAndroid.clear(context)
         UnlockAttempts.load(context)
         UnlockAttempts.setEnabled(context, false)
         install(x, "Notes")
         install(other, "Diary")
+        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
+            packageName = systemUi
+            applicationInfo = ApplicationInfo().apply {
+                packageName = systemUi
+                flags = ApplicationInfo.FLAG_SYSTEM
+            }
+        })
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         vault.setAppLock(x, true)
@@ -93,7 +103,9 @@ class SystemAppLockTest {
         engine = Robolectric.buildService(BioKeyAccessibilityService::class.java).create()
         BioKeyAccessibilityService::class.java.getDeclaredMethod("onServiceConnected").apply { isAccessible = true }.invoke(engine.get())
         // Android's words, in English, as on the owner's phone.
-        engine.get().systemPromptWords = SystemAppLockPrompt(oneApp, "%1\$s and %2\$s are protected with app lock", null, title)
+        engine.get().androidLock.promptWords = SystemAppLockPrompt(oneApp, "%1\$s and %2\$s are protected with app lock", null, title)
+        // The apps' names are read in place, not on a thread of their own the test would have to wait for.
+        engine.get().androidLock.namesReader = Executor { it.run() }
         idle()
         homeInFront()
     }
@@ -245,6 +257,89 @@ class SystemAppLockTest {
         homeInFront()
         idle(1_000)
         assertFalse(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+    }
+
+    @Test
+    fun theAppsNamesAreReadAgainWhenThePhonesLanguageChanges() {
+        // Read once, in English.
+        androidCoverComesUp()
+        androidAsksForNotes()
+        androidLetsThrough(x)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+        LockStateTracker.lockAll(reason = "test")
+        homeInFront()
+        // The language changes: Notes is Notizen now, on its icon and on Android's prompt. No app
+        // was installed or updated, so only the language says the names are out of date.
+        install(x, "Notizen")
+        RuntimeEnvironment.setQualifiers("+de")
+        engine.get().onConfigurationChanged(context.resources.configuration)
+        // (The prompt's own words would be read from Android here; the test's stand in for them.)
+        engine.get().androidLock.promptWords = SystemAppLockPrompt(oneApp, "%1\$s and %2\$s are protected with app lock", null, title)
+        androidCoverComesUp()
+        androidPromptSays(title, "Notizen", oneApp, "Use PIN")
+        androidLetsThrough(x)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+        assertEquals(emptyList<String>(), covered(x))
+    }
+
+    /** The apps' names are read when the test says, on another thread, as they are on a phone. */
+    private class QueuedReads : Executor {
+        val waiting = ArrayList<Runnable>()
+        override fun execute(read: Runnable) {
+            waiting += read
+        }
+
+        fun run() {
+            val reads = waiting.toList()
+            waiting.clear()
+            Thread { reads.forEach(Runnable::run) }.apply { start(); join() }
+        }
+    }
+
+    @Test
+    fun aPromptThatCameBeforeTheNamesWereReadIsPlacedOnceTheyAre() {
+        val reads = QueuedReads()
+        engine.get().androidLock.namesReader = reads
+        androidCoverComesUp()
+        // Asked for as the cover comes, before its prompt is even up.
+        assertEquals(1, reads.waiting.size)
+        androidAsksForNotes()
+        // Not read yet, the prompt can't be placed, not now and not at the look a moment later.
+        idle(1_000)
+        assertEquals(1, reads.waiting.size)
+        assertEquals(emptySet<String>(), AlsoLockedByAndroid.apps.value)
+        reads.run()
+        idle()
+        // Read: the prompt still up is looked at again, and names Notes.
+        assertEquals(setOf(x), AlsoLockedByAndroid.apps.value)
+        androidLetsThrough(x)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+        assertEquals(emptyList<String>(), covered(x))
+    }
+
+    @Test
+    fun theNamesAreReadAgainAsThePhonesAppsChangeNotAsAPromptWaits() {
+        val reads = QueuedReads()
+        engine.get().androidLock.namesReader = reads
+        // The engine starting: read once, ahead of any prompt.
+        engine.get().androidLock.warmUp()
+        assertEquals(1, reads.waiting.size)
+        reads.run()
+        idle()
+        // An app is installed (in any profile: the launcher's own list says so). A moment after
+        // the last such change they are read again, with no prompt in sight.
+        shadowOf(context.getSystemService(LauncherApps::class.java)).notifyPackageAdded("com.example.new")
+        idle(100)
+        assertEquals(0, reads.waiting.size)
+        idle(2_500)
+        assertEquals(1, reads.waiting.size)
+        reads.run()
+        idle()
+        // So the next prompt is placed at once.
+        androidCoverComesUp()
+        androidAsksForNotes()
+        assertEquals(0, reads.waiting.size)
+        assertEquals(setOf(x), AlsoLockedByAndroid.apps.value)
     }
 
     @Test
@@ -446,6 +541,35 @@ class SystemAppLockTest {
     }
 
     @Test
+    fun whatHasAgedIsForgottenAsBioKeyStartsAndWhileItRuns() {
+        val start = System.currentTimeMillis()
+        val kept = context.getSharedPreferences("biokey_android_app_lock", Context.MODE_PRIVATE)
+        try {
+            // Seen once, and Android's App lock switched off for it since: no prompt ever notes it again.
+            AlsoLockedByAndroid.clock = { start }
+            AlsoLockedByAndroid.note(context, x)
+            assertEquals(setOf(x), kept.all.keys)
+            // BioKey's screen is looked at within the month, then after it, in the same process.
+            AlsoLockedByAndroid.clock = { start + AlsoLockedByAndroid.FORGET_AFTER_MS - 1 }
+            AlsoLockedByAndroid.refresh(context)
+            assertEquals(setOf(x), AlsoLockedByAndroid.apps.value)
+            AlsoLockedByAndroid.clock = { start + AlsoLockedByAndroid.FORGET_AFTER_MS + 1 }
+            AlsoLockedByAndroid.refresh(context)
+            assertEquals(emptySet<String>(), AlsoLockedByAndroid.apps.value)
+            assertEquals(emptySet<String>(), kept.all.keys)
+            // And one still on the phone as BioKey next starts, a month on, goes then.
+            kept.edit().putLong(other, start).commit()
+            AlsoLockedByAndroid.forgetLoadedForTests()
+            AlsoLockedByAndroid.load(context)
+            assertEquals(emptySet<String>(), AlsoLockedByAndroid.apps.value)
+            assertEquals(emptySet<String>(), kept.all.keys)
+        } finally {
+            AlsoLockedByAndroid.clock = System::currentTimeMillis
+            AlsoLockedByAndroid.clear(context)
+        }
+    }
+
+    @Test
     fun anAppNotSeenLockedByAndroidForAMonthIsForgotten() {
         val start = System.currentTimeMillis()
         try {
@@ -454,8 +578,93 @@ class SystemAppLockTest {
             AlsoLockedByAndroid.clock = { start + AlsoLockedByAndroid.FORGET_AFTER_MS + 1 }
             AlsoLockedByAndroid.note(context, other)
             assertEquals(setOf(other), AlsoLockedByAndroid.apps.value)
+            // Forgotten on the phone too, not only left off the screen.
+            assertEquals(setOf(other), context.getSharedPreferences("biokey_android_app_lock", Context.MODE_PRIVATE).all.keys)
         } finally {
             AlsoLockedByAndroid.clock = System::currentTimeMillis
         }
+    }
+    @Test
+    fun namesWrappedInDirectionMarksOrSpacedDifferentlyAreTheSameNames() {
+        val words = SystemAppLockPrompt("This app is protected with app lock", "%1\$s and %2\$s are protected with app lock", title = "Verify it\u2019s you")
+        // Android's own words with a direction mark or a stray space are still its words.
+        assertTrue(words.namesOneApp(listOf("\u200EThis app is protected with app lock ")))
+        assertEquals(listOf("Notes"), words.namesIn(listOf("Verify it\u2019s you", "This app is protected with app lock", "Notes\u200E ")))
+        assertEquals(listOf("Notes", "Diary"), words.namesIn(listOf("\u2068Notes\u2069 and Diary are protected with app lock")))
+        assertTrue(words.isPromptWindow(" Verify it\u2019s you\u200F"))
+    }
+
+    @Test
+    fun coverRecognisesBothQpr3Beta5AndEarlierActivityNames() {
+        assertTrue(SystemAppLock.isCover(SystemAppLock.PACKAGE, SystemAppLock.COVER_CLASS))
+        assertTrue(SystemAppLock.isCover(SystemAppLock.PACKAGE, SystemAppLock.LEGACY_COVER_CLASS))
+        assertFalse(SystemAppLock.isCover(SystemAppLock.PACKAGE, "com.android.internal.app.ResolverActivity"))
+        assertFalse(SystemAppLock.isCover("com.example.fake", SystemAppLock.COVER_CLASS))
+
+        // Earlier QPR3 beta cover class still lowers BioKey's tap cover and avoids double prompting.
+        tapIcon("Notes")
+        assertTrue(shield().isShowing)
+        onScreen(window(coverWindowId, SystemAppLock.PACKAGE), window(1, launcher, active = false))
+        send(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, SystemAppLock.PACKAGE, SystemAppLock.LEGACY_COVER_CLASS, windowId = coverWindowId, wait = 100)
+        assertFalse(shield().isShowing)
+        androidAsksForNotes()
+        androidLetsThrough(x)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+        assertEquals(emptyList<String>(), covered(x))
+    }
+
+    @Test
+    fun threeAndFourOrMoreAppPromptsNameOnlyExplicitlyListedApps() {
+        val photos = "com.example.photos"
+        val bank = "com.example.bank"
+        install(photos, "Photos")
+        install(bank, "Bank")
+        vault.setAppLock(other, true)
+        vault.setAppLock(bank, true)
+
+        val fourOrMore = "{count, plural, =1 {{app1}, {app2}, {app3}, and # other app are protected with app lock} " +
+            "other {{app1}, {app2}, {app3}, and # other apps are protected with app lock} }"
+        val words = SystemAppLockPrompt(
+            oneApp = oneApp,
+            twoApps = "%1\$s and %2\$s are protected with app lock",
+            threeApps = "%1\$s, %2\$s, and %3\$s are protected with app lock",
+            title = title,
+            fourOrMoreApps = fourOrMore
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            words.namesIn(listOf(title, "Notes, Diary, and Photos are protected with app lock"))
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            words.namesIn(listOf(title, "Notes, Diary, Photos, and 1 other app are protected with app lock"))
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            words.namesIn(listOf(title, "Notes, Diary, Photos, and 3 other apps are protected with app lock"))
+        )
+
+        // Localized ICU plural format without spaces around '#' (e.g. Slovak) or reordered text (Tagalog).
+        val tagalog = SystemAppLockPrompt(
+            oneApp = "Pinoprotektahan ng app lock ang app na ito",
+            fourOrMoreApps = "{count,plural, =1{Pinoprotektahan ng app lock ang {app1}, {app2}, {app3}, at # pang app}" +
+                "other{Pinoprotektahan ng app lock ang {app1}, {app2}, {app3}, at # pang app}}"
+        )
+        assertEquals(
+            listOf("Notes", "Diary", "Photos"),
+            tagalog.namesIn(listOf("Pinoprotektahan ng app lock ang Notes, Diary, Photos, at 2 pang app"))
+        )
+
+        // End-to-end: named locked apps (Notes, Diary) open once; the unnamed 4th locked app (Bank) still asks BioKey.
+        engine.get().androidLock.promptWords = words
+        androidCoverComesUp()
+        androidPromptSays(title, "Notes, Diary, Photos, and 1 other app are protected with app lock")
+        androidLetsThrough(x)
+        androidLetsThrough(other)
+        assertTrue(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.GRACE_5_MINUTES))
+        assertTrue(LockStateTracker.isAppUnlocked(other, LockTimeoutMode.GRACE_5_MINUTES))
+        androidLetsThrough(bank)
+        assertFalse(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
+        assertEquals(listOf("Covered $bank (opened)"), covered(bank))
     }
 }

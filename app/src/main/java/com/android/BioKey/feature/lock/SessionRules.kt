@@ -60,6 +60,8 @@ internal class SessionRules(private val env: Env) {
         fun mayCover(pkg: String): Boolean
         /** The one app whose name is [title], if exactly one is. */
         fun appTitled(title: String): String? = null
+        /** Locked apps whose name or activity title matches [title], for failing closed on unreadable windows. */
+        fun lockedTitled(title: String): List<String> = emptyList()
         /** Whether [title] is [pkg]'s name or the title of one of its screens. */
         fun isTitleOf(pkg: String, title: String): Boolean = false
     }
@@ -148,16 +150,26 @@ internal class SessionRules(private val env: Env) {
     }
 
     fun reconcile(screen: Screen): Outcome {
-        val visible = screen.visible
+        val resolvedFront = titledFront(screen)
+        val front = resolvedFront ?: screen.front
+        val unreadableOwner = resolvedFront ?: screen.lastForeground?.takeIf {
+            front == UNIDENTIFIED_APP && env.isLocked(it) && LockStateTracker.isAppUnlocked(it, env.timeoutOf(it))
+        }
+        val visible = if (unreadableOwner != null && UNIDENTIFIED_APP in screen.visible) {
+            LinkedHashSet<String>(screen.visible.size).apply {
+                for (pkg in screen.visible) add(if (pkg == UNIDENTIFIED_APP) unreadableOwner else pkg)
+            }
+        } else {
+            screen.visible
+        }
         val now = screen.now
         var recheck: Long? = null
         fun recheckIn(ms: Long) {
             recheck = minOf(recheck ?: ms, ms)
         }
 
-        val front = titledFront(screen) ?: screen.front
-
         // 1. On screen: in use, nothing ages.
+        if (resolvedFront != null) LockStateTracker.claimNamed(resolvedFront)
         for (pkg in visible) {
             pendingLeaves.remove(pkg)
             arriving.remove(pkg)
@@ -230,9 +242,16 @@ internal class SessionRules(private val env: Env) {
     private fun titledFront(screen: Screen): String? {
         if (screen.front != UNIDENTIFIED_APP) return null
         val title = screen.frontTitle?.takeIf { it.isNotBlank() } ?: return null
+        val last = screen.lastForeground
+        val lastOpen = last != null && (!env.isLocked(last) || LockStateTracker.isAppUnlocked(last, env.timeoutOf(last)))
+        if (lastOpen && env.isTitleOf(last, title)) return null
+        val lockedMatches = env.lockedTitled(title)
+        if (lockedMatches.isNotEmpty()) {
+            if (lastOpen && lockedMatches.any { it in PasswordManager.aliasesOf(last) }) return null
+            lockedMatches.firstOrNull { env.mayCover(it) }?.let { return it }
+        }
         val app = env.appTitled(title) ?: return null
-        val last = screen.lastForeground ?: return app
-        if (app in PasswordManager.aliasesOf(last) || env.isTitleOf(last, title)) return null
+        if (lastOpen && app in PasswordManager.aliasesOf(last)) return null
         return app
     }
 

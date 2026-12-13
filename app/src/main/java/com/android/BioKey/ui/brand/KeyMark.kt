@@ -123,10 +123,10 @@ internal object KeyMark {
     private const val FLOW_GAP = 4f
     private val FLOW_GAPS = intArrayOf(2, 2, 2, 1, 1)
 
-    /** Each ridge's path, measured, to cut the flowing pieces from; and where those are drawn. */
+    /** Each ridge's path, measured, to cut the flowing pieces from; dedicated Path per ridge avoids SkPath copy-on-mutate in HWUI DisplayLists. */
     private val ridgeMeasures = ridges.map { PathMeasure(it, false) }
     private val ridgeLengths = ridgeMeasures.map { it.length }
-    private val flowing = Path()
+    private val flowing = Array(RIDGE_COUNT) { Path() }
 
     /**
      * Draws the mark fitted into [width] x [height] at [left], [top] (centred, its proportions
@@ -172,26 +172,27 @@ internal object KeyMark {
         val gaps = FLOW_GAPS[i]
         val spacing = length / gaps
         val first = ((flow % spacing) + spacing) % spacing
-        flowing.reset()
+        val dest = flowing[i]
+        dest.reset()
         for (g in 0 until gaps) {
             // The piece from this gap's end to the next gap's start, round the ridge's end if need be.
             val from = first + g * spacing + FLOW_GAP
             val to = first + (g + 1) * spacing
             if (to <= from) continue
-            cut(i, from, to, length)
+            cut(i, from, to, length, dest)
         }
-        return flowing
+        return dest
     }
 
-    /** Adds ridge [i] from [from] to [to] (either past its [length], going round) to [flowing]. */
-    private fun cut(i: Int, from: Float, to: Float, length: Float) {
+    /** Adds ridge [i] from [from] to [to] (either past its [length], going round) to [dest]. */
+    private fun cut(i: Int, from: Float, to: Float, length: Float, dest: Path) {
         val a = from % length
         val b = to % length
         if (a < b || (to - from) >= length) {
-            ridgeMeasures[i].getSegment(a, if (b == 0f) length else b, flowing, true)
+            ridgeMeasures[i].getSegment(a, if (b == 0f) length else b, dest, true)
         } else {
-            ridgeMeasures[i].getSegment(a, length, flowing, true)
-            ridgeMeasures[i].getSegment(0f, b, flowing, true)
+            ridgeMeasures[i].getSegment(a, length, dest, true)
+            ridgeMeasures[i].getSegment(0f, b, dest, true)
         }
     }
 

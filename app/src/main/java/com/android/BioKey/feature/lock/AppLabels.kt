@@ -5,10 +5,11 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.UserManager
 import com.android.BioKey.BioKeyApplication
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.PasswordManager
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import com.android.BioKey.core.bestEffort
 
 /**
  * The names apps go by on this phone, for telling which app a tap on the home screen, a Recents
@@ -26,7 +27,8 @@ internal class AppLabels(context: Context) {
 
         /** The name part of a label, lower-cased: "Messages, 3 notifications" or a multi-line card -> "messages". */
         fun key(raw: CharSequence?): String? =
-            raw?.toString()?.lineSequence()?.firstOrNull()?.substringBefore(',')?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            raw?.toString()?.lineSequence()?.firstOrNull()?.let { com.android.BioKey.core.data.AppText.cleanLabel(it) }
+                ?.substringBefore(',')?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() }
     }
 
     private data class Stamp(val locked: Set<String>, val locales: String, val packages: Int)
@@ -38,11 +40,13 @@ internal class AppLabels(context: Context) {
         /** Name -> the packages that go by it. */
         val byName: Map<String, Set<String>>,
         /** Locked package -> its names and the titles of all its screens. */
-        val titles: Map<String, Set<String>>
+        val titles: Map<String, Set<String>>,
+        /** Screen/app title -> locked packages that declare that name or activity title. */
+        val lockedByTitle: Map<String, Set<String>>
     )
 
     private val context = context.applicationContext
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-app-labels").apply { isDaemon = true } }
+    private val executor = BioKeyExecutors.singleLane("biokey-app-labels")
     private val building = AtomicBoolean(false)
     @Volatile private var snapshot: Snapshot? = null
     @Volatile private var wanted: Stamp? = null
@@ -59,6 +63,22 @@ internal class AppLabels(context: Context) {
     fun appTitled(title: String, locked: Set<String>): String? {
         val name = key(title) ?: return null
         return current(locked)?.byName?.get(name)?.singleOrNull()
+    }
+
+    /**
+     * Locked apps among [locked] whose name or declared activity title matches [title].
+     * Used to fail closed when an unreadable (`accessibilityDataSensitive`) window matches a
+     * locked app even if an unlocked app shares the same label or the window is a titled sub-screen.
+     */
+    fun lockedTitled(title: String, locked: Set<String>): List<String> {
+        val name = key(title) ?: return emptyList()
+        val snap = current(locked)
+        if (snap != null) {
+            val fromTitles = snap.lockedByTitle[name].orEmpty()
+            if (fromTitles.isNotEmpty()) return fromTitles.filter { it in locked }
+            return emptyList()
+        }
+        return locked.filter { pkg -> name in directNames(pkg) }
     }
 
     /** Whether [title] is [pkg]'s name or one of its screens' titles (as far as known). */
@@ -100,6 +120,8 @@ internal class AppLabels(context: Context) {
                     }
                 } finally {
                     building.set(false)
+                    val next = wanted
+                    if (next != null && snapshot?.stamp != next) rebuild(next)
                 }
             }
         }.onFailure { building.set(false) }
@@ -122,7 +144,7 @@ internal class AppLabels(context: Context) {
         val profiles = runCatching { context.getSystemService(UserManager::class.java)?.userProfiles }.getOrNull().orEmpty()
         for (user in profiles) {
             val activities = runCatching { launcherApps?.getActivityList(null, user) }.getOrNull().orEmpty()
-            for (activity in activities) runCatching { name(activity.componentName.packageName, activity.label) }
+            for (activity in activities) bestEffort { name(activity.componentName.packageName, activity.label) }
         }
         val pm = context.packageManager
         val titles = HashMap<String, Set<String>>()
@@ -140,16 +162,25 @@ internal class AppLabels(context: Context) {
         }
         val byName = HashMap<String, MutableSet<String>>()
         for ((pkg, set) in names) for (n in set) byName.getOrPut(n, ::HashSet) += pkg
-        return Snapshot(stamp, names, byName, titles)
+        val lockedByTitle = HashMap<String, MutableSet<String>>()
+        for ((pkg, set) in titles) for (t in set) lockedByTitle.getOrPut(t, ::HashSet) += pkg
+        return Snapshot(stamp, names, byName, titles, lockedByTitle)
     }
 
     private fun directNames(pkg: String): Set<String> = direct.getOrPut(pkg) {
         buildSet {
             if (pkg in PasswordManager.ALIASES) add(GOOGLE_PASSWORD_MANAGER)
-            val label = AppInfoCache.get(pkg)?.label ?: runCatching {
+            val real = realPackage(pkg)
+            val label: CharSequence? = AppInfoCache.cachedLabel(pkg) ?: runCatching {
                 val pm = context.packageManager
-                pm.getApplicationLabel(pm.getApplicationInfo(realPackage(pkg), 0))
-            }.getOrNull()
+                pm.getApplicationLabel(pm.getApplicationInfo(real, 0))
+            }.getOrNull() ?: run {
+                val launcherApps = context.getSystemService(LauncherApps::class.java)
+                val profiles = runCatching { context.getSystemService(UserManager::class.java)?.userProfiles }.getOrNull().orEmpty()
+                profiles.firstNotNullOfOrNull { user ->
+                    runCatching { launcherApps?.getActivityList(real, user)?.firstOrNull()?.label }.getOrNull()
+                }
+            }
             key(label)?.let(::add)
         }
     }

@@ -12,6 +12,7 @@ import androidx.annotation.VisibleForTesting
 import com.android.BioKey.R
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.bestEffort
 
 /**
  * Which detection engine protects locked apps.
@@ -52,7 +53,7 @@ object ProtectionEngine {
     fun hasUsageAccess(context: Context): Boolean {
         val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
         val op = AppOpsManager.OPSTR_GET_USAGE_STATS
-        val mode = if (Build.VERSION.SDK_INT >= 36) {
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             appOps.checkOpNoThrow(op, Process.myUid(), context.packageName)
         } else {
             @Suppress("DEPRECATION")
@@ -114,6 +115,21 @@ object ProtectionEngine {
     private fun compatibilityUp(context: Context): Boolean =
         !SecurityVault.getInstance(context).isSetupCompleted() || FeatureLinks.engines.compatibilityRunning || FeatureLinks.engines.compatibilityStartPending
 
+    /**
+     * Whether something is running that will notice the owner going somewhere else while BioKey
+     * is away on a trip it started itself (a settings page, the file picker), and end the session
+     * the trip kept ([LockStateTracker.isOwnTripActive]). The accessibility engine always looks.
+     * Compatibility mode looks only while it has something to lock (it rests while protection is
+     * paused or nothing is locked), and with no engine nothing looks at all: there, a trip keeps
+     * no session, and coming back asks who it is.
+     */
+    fun watchesTrips(context: Context): Boolean = when (mode(context)) {
+        Mode.ACCESSIBILITY -> true
+        Mode.COMPATIBILITY -> SecurityVault.getInstance(context).let { it.isProtectionActive() && it.getLockedPackages().isNotEmpty() } &&
+            FeatureLinks.engines.compatibilityRunning
+        else -> false
+    }
+
     /** Whether locked apps are being watched by an engine, in [mode]. */
     fun isProtecting(mode: Mode): Boolean = mode == Mode.ACCESSIBILITY || mode == Mode.COMPATIBILITY
 
@@ -138,6 +154,8 @@ object ProtectionEngine {
                 ProtectionAlerts.serviceStopped(context)
             }
         }
+        // Which engine runs decides who says "Protection paused" ([PauseNotice]).
+        bestEffort { PauseNotice.update(context) }
         return shouldRun && (FeatureLinks.engines.compatibilityRunning || FeatureLinks.engines.compatibilityStartPending)
     }
 }

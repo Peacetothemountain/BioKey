@@ -27,6 +27,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.security.FrontApp
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.core.security.SecurityVault
@@ -110,7 +111,29 @@ class CompatibilityEngineTest {
         SecurityVault.resetForTests()
         Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
         ShadowSettings.setCanDrawOverlays(true)
-        LockStateTracker.lockAll()
+        LockStateTracker.resetForTests()
+        val pm = shadowOf(context.packageManager)
+        for (sysPkg in listOf(
+            "com.android.systemui",
+            "com.android.settings",
+            "com.android.vending",
+            "com.android.chrome",
+            PasswordManager.GMS,
+            PasswordManager.CREDENTIAL_MANAGER,
+            "com.android.credentialmanager",
+            "com.google.android.permissioncontroller",
+            "com.google.android.packageinstaller",
+            "com.google.android.documentsui"
+        )) {
+            pm.installPackage(PackageInfo().apply {
+                packageName = sysPkg
+                applicationInfo = ApplicationInfo().apply {
+                    packageName = sysPkg
+                    flags = ApplicationInfo.FLAG_SYSTEM
+                }
+            })
+        }
+        ForegroundRules.resetSystemLists()
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         vault.setAppLock(bank, true)
@@ -535,6 +558,104 @@ class CompatibilityEngineTest {
     }
 
     @Test
+    fun anAppLeftOnScreenAsThePhoneLocksWithTheScreenIsCoveredBehindTheKeyguard() {
+        unlockBank()
+        started()
+        // The power button: the phone is locked by the time the screen is off.
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        keyguard.setKeyguardLocked(true)
+        keyguard.setIsDeviceLocked(true)
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        step()
+        assertFalse(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
+        // Its lock screen is asked for there and then, so unlocking the phone shows that, not the bank.
+        assertEquals("Covered $bank (on screen as the phone locked)", covered(bank).last())
+        val behind = started().filter { it.component?.className == lockScreen && it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) }
+        assertEquals(bank, behind.single().getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE))
+        // Once: nothing more as the screen comes back with the phone still locked.
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+        repeat(3) { step() }
+        assertEquals(0, lockScreensFor(started(), bank))
+    }
+
+    @Test
+    fun anAppNotLockedLeftOnScreenAsThePhoneLocksIsLeftAlone() {
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        started()
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        screenOffPhoneLocks()
+        assertTrue(started().none { it.component?.className == lockScreen })
+    }
+
+    @Test
+    fun aSplitLeftOnScreenAsThePhoneLocksWithTheScreenIsAskedForInOnePrompt() {
+        vault.setAppLock(chat, true)
+        LockStateTracker.onAppUnlocked(bank)
+        LockStateTracker.onAppUnlocked(chat)
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        started()
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        screenOffPhoneLocks()
+        val behind = started().filter { it.component?.className == lockScreen && it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) }
+        val target = behind.single().getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE)!!
+        assertEquals(listOf(if (target == bank) chat else bank), UsageWatchService.lockedAppsOnScreenWith(target))
+    }
+
+    @Test
+    fun aSplitUnderAScreensaverIsAskedForInOnePrompt() {
+        vault.setAppLock(chat, true)
+        LockStateTracker.onAppUnlocked(bank)
+        LockStateTracker.onAppUnlocked(chat)
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        started()
+        context.sendBroadcast(Intent(Intent.ACTION_DREAMING_STARTED))
+        step()
+        val behind = started().filter { it.component?.className == lockScreen && it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) }
+        val target = behind.single().getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE)!!
+        // What its lock screen hides is still known once the screensaver ends: one prompt for both.
+        assertEquals(listOf(if (target == bank) chat else bank), UsageWatchService.lockedAppsOnScreenWith(target))
+        context.sendBroadcast(Intent(Intent.ACTION_DREAMING_STOPPED))
+        step()
+    }
+
+    @Test
+    fun lockThisAppKnowsTheAppInFrontWhileNothingIsRead() {
+        // Paused from BioKey's own screen: the last thing the engine saw in front.
+        event(ACTIVITY_RESUMED, context.packageName, bioKeysScreen)
+        step()
+        vault.pauseProtection(null)
+        repeat(3) { step() }
+        event(ACTIVITY_RESUMED, chat)
+        repeat(3) { step() }
+        // Nothing to protect, so nothing was read: the engine never saw the chat app come forward.
+        assertEquals(context.packageName, FrontApp.last)
+        // The tile asks usage access itself then.
+        assertEquals(chat, UsageWatchService.appInFrontForTile(context))
+        // Reading again, the engine's own word counts.
+        vault.resumeProtection()
+        repeat(3) { step() }
+        assertEquals(FrontApp.last, UsageWatchService.appInFrontForTile(context))
+        assertEquals(chat, FrontApp.last)
+    }
+
+    @Test
+    fun lockThisAppCanLockAFirstApp() {
+        // Nothing locked yet: the engine runs, but reads nothing.
+        vault.setAppLock(bank, false)
+        repeat(3) { step() }
+        event(ACTIVITY_RESUMED, chat)
+        repeat(3) { step() }
+        assertEquals(chat, UsageWatchService.appInFrontForTile(context))
+    }
+
+    @Test
     fun withNoCoverAndNoLockScreenTheAppGoesHome() {
         // The cover's window can't be shown, and Android refuses the lock screen without a word.
         (UsageWatchService::class.java.getDeclaredField("shield").apply { isAccessible = true }.get(engine.get()) as InstantShieldOverlay).destroy()
@@ -563,14 +684,34 @@ class CompatibilityEngineTest {
         assertEquals(emptyList<String>(), UsageWatchService.lockedAppsOnScreenWith(bank))
     }
 
-    /** The bank's [cls] is the phone's lock-screen camera (it answers the secure camera intent). */
-    private fun bankIsTheLockScreenCamera(cls: String) {
+    /** The bank's [cls] is the phone's lock-screen camera (a preinstalled system camera answering the secure camera intent). */
+    private fun bankIsTheLockScreenCamera(cls: String, systemApp: Boolean = true) {
         val secure = ComponentName(bank, cls)
         shadowOf(context.packageManager).apply {
+            installPackage(android.content.pm.PackageInfo().apply {
+                packageName = bank
+                applicationInfo = android.content.pm.ApplicationInfo().apply {
+                    packageName = bank
+                    if (systemApp) flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                }
+            })
             addActivityIfNotPresent(secure)
             addIntentFilterForActivity(secure, IntentFilter(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE).apply { addCategory(Intent.CATEGORY_DEFAULT) })
         }
         ForegroundRules.resetSystemLists()
+    }
+
+    @Test
+    fun aDownloadedAppClaimingTheCameraIntentIsStillCoveredOverTheKeyguard() {
+        val secure = "$bank.SecureCameraActivity"
+        bankIsTheLockScreenCamera(secure, systemApp = false)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+        started()
+        event(ACTIVITY_RESUMED, bank, secure)
+        repeat(9) { step(150) }
+        assertEquals(listOf("Covered $bank (opened)"), covered(bank))
+        assertTrue(started().any { it.component?.className == lockScreen })
     }
 
     @Test
@@ -590,6 +731,291 @@ class CompatibilityEngineTest {
         step()
         assertEquals(listOf("Covered $bank (opened)"), covered(bank))
         assertTrue(started().any { it.component?.className == lockScreen })
+    }
+
+    /** The lock-screen camera opens over the keyguard and is closed again: back on the keyguard, where nothing comes forward to say so. */
+    private fun theLockScreenCameraOpensAndClosesOverTheKeyguard(secure: String) {
+        bankIsTheLockScreenCamera(secure)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).apply {
+            setKeyguardLocked(true)
+            setIsDeviceLocked(true)
+        }
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+        // The phone has been locked a while: the engine knows before anything opens over the keyguard.
+        repeat(4) { step() }
+        event(ACTIVITY_RESUMED, bank, secure)
+        repeat(8) { step(150) }
+        assertEquals(emptyList<String>(), covered(bank))
+        event(ACTIVITY_PAUSED, bank, secure)
+        event(ACTIVITY_STOPPED, bank, secure)
+        repeat(3) { step() }
+        started()
+    }
+
+    @Test
+    fun aLockScreenCameraClosedSinceIsntCoveredAsTheScreenGoesOff() {
+        theLockScreenCameraOpensAndClosesOverTheKeyguard("$bank.SecureCameraActivity")
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        repeat(3) { step() }
+        // Nothing of it is on screen: no lock screen waits behind the keyguard to ask for it.
+        assertEquals(emptyList<String>(), covered(bank))
+        assertTrue(started().none { it.component?.className == lockScreen })
+    }
+
+    @Test
+    fun aLockScreenCameraStillOpenIsntCoveredAsTheScreenGoesOffEither() {
+        // It closes itself with the screen: a lock screen waiting behind the keyguard would ask
+        // for a camera that isn't there once the phone is unlocked.
+        val secure = "$bank.SecureCameraActivity"
+        bankIsTheLockScreenCamera(secure)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).apply {
+            setKeyguardLocked(true)
+            setIsDeviceLocked(true)
+        }
+        val power = shadowOf(context.getSystemService(PowerManager::class.java))
+        power.setIsInteractive(true)
+        repeat(4) { step() }
+        event(ACTIVITY_RESUMED, bank, secure)
+        repeat(8) { step(150) }
+        started()
+        power.setIsInteractive(false)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        repeat(3) { step() }
+        assertEquals(emptyList<String>(), covered(bank))
+        assertTrue(started().none { it.component?.className == lockScreen })
+    }
+
+    @Test
+    fun aLockScreenAlreadyUpAsTheScreenGoesOffStillAsksForBothHalves() {
+        vault.setAppLock(chat, true)
+        // A pair opened from Recents, neither unlocked: one is covered, and its lock screen comes
+        // up over both, which stop under it.
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        val target = started().last { it.component?.className == lockScreen }.getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE)!!
+        val other = if (target == bank) chat else bank
+        lockScreenOpensOverPair(target, bank to "$bank.MainActivity", chat to "$chat.MainActivity")
+        assertEquals(listOf(other), UsageWatchService.lockedAppsOnScreenWith(target))
+        // The power button, before it's answered: the phone locks with the lock screen still up.
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        screenOffPhoneLocks()
+        // Its prompt, once the phone is unlocked, still names the other half.
+        assertEquals(listOf(other), UsageWatchService.lockedAppsOnScreenWith(target))
+    }
+
+    @Test
+    fun whatWasOnScreenAsTheScreenWentOffIsForgottenOnceItIsBackInUse() {
+        vault.setAppLock(chat, true)
+        LockStateTracker.onAppUnlocked(bank)
+        LockStateTracker.onAppUnlocked(chat)
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        val power = shadowOf(context.getSystemService(PowerManager::class.java))
+        // The screen times out and comes back within Android's lock delay: never locked.
+        keyguard.setIsDeviceLocked(false)
+        power.setIsInteractive(false)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        step()
+        power.setIsInteractive(true)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+        repeat(2) { step() }
+        assertTrue(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
+        // The chat half is closed; the bank goes on, full screen.
+        event(ACTIVITY_PAUSED, chat)
+        event(ACTIVITY_STOPPED, chat)
+        event(ACTIVITY_RESUMED, bank)
+        repeat(2) { step() }
+        started()
+        // Lockdown: the phone locks with the screen on.
+        keyguard.setKeyguardLocked(true)
+        keyguard.setIsDeviceLocked(true)
+        repeat(6) { step() }
+        assertEquals("Covered $bank (on screen as the phone locked)", covered(bank).last())
+        // Only the bank was on screen: its prompt names nothing that had gone by then.
+        assertEquals(emptyList<String>(), UsageWatchService.lockedAppsOnScreenWith(bank))
+    }
+
+    @Test
+    fun anAppThatClosedOverTheKeyguardIsntCoveredAsTheScreenGoesOff() {
+        // The phone has been locked a while. The bank (not the camera) comes up over the keyguard
+        // and is covered there; its lock screen is cancelled and it closes: back to the keyguard,
+        // where nothing comes forward, so the bank is still the last app heard of in front.
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(true)
+        val power = shadowOf(context.getSystemService(PowerManager::class.java))
+        power.setIsInteractive(true)
+        repeat(4) { step() }
+        assertEquals(1, bankComesForwardOnTheKeyguard { }.size)
+        lockScreenUp(null)
+        event(ACTIVITY_PAUSED, bank)
+        event(ACTIVITY_STOPPED, bank)
+        repeat(3) { step() }
+        started()
+        val before = covered(bank).size
+        power.setIsInteractive(false)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        repeat(3) { step() }
+        // The screen went off from the keyguard: nothing was left on it to cover.
+        assertEquals(before, covered(bank).size)
+        assertTrue(started().none { it.component?.className == lockScreen })
+    }
+
+    @Test
+    fun lockAllOverTheKeyguardLeavesTheLockScreenCameraAlone() {
+        val secure = "$bank.SecureCameraActivity"
+        bankIsTheLockScreenCamera(secure)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).apply {
+            setKeyguardLocked(true)
+            setIsDeviceLocked(true)
+        }
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+        repeat(4) { step() }
+        event(ACTIVITY_RESUMED, bank, secure)
+        repeat(8) { step(150) }
+        started()
+        // "Lock all" from the tile, with the camera open over the lock screen.
+        LockStateTracker.lockAll(reason = "test")
+        repeat(4) { step() }
+        assertEquals(emptyList<String>(), covered(bank))
+        assertTrue(started().none { it.component?.className == lockScreen })
+    }
+
+    @Test
+    fun lockAllOverTheKeyguardDoesntSendALockScreenAlreadyThereBehindIt() {
+        // The bank over the keyguard (an alarm ringing, say) has its lock screen over it too.
+        val over = bankComesForwardOnTheKeyguard { }
+        assertTrue(over.none { it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) })
+        lockScreenOpensOver(bank, bank)
+        started()
+        LockStateTracker.lockAll(reason = "test")
+        repeat(4) { step() }
+        assertTrue(started().none { it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) })
+    }
+
+    @Test
+    fun lockAllOverTheKeyguardDoesntSendALockScreenOnItsWayBehindItEither() {
+        // The bank has just come up over the keyguard: covered, its lock screen asked for but not
+        // up yet, when every session ends ("Lock all", a pause running out).
+        val over = bankComesForwardOnTheKeyguard { }
+        assertTrue(over.none { it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) })
+        assertTrue(shield().isShowing)
+        started()
+        LockStateTracker.lockAll(reason = "test")
+        repeat(4) { step() }
+        assertTrue(started().none { it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) })
+    }
+
+    @Test
+    fun anAppShowingOverTheKeyguardAsProtectionComesBackIsCovered() {
+        // Paused, with the phone locked: the bank comes up over the keyguard (navigation, a call)
+        // unseen, as nothing is read meanwhile. The pause ends with it still there.
+        vault.pauseProtection(null)
+        repeat(3) { step() }
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+        event(ACTIVITY_RESUMED, bank)
+        repeat(3) { step() }
+        assertEquals(emptyList<String>(), covered(bank))
+        started()
+        vault.resumeProtection()
+        repeat(10) { step(150) }
+        // Seen to as if it had just come forward over the keyguard: covered there.
+        assertEquals(1, covered(bank).size)
+        assertTrue(started().any { it.component?.className == lockScreen && it.getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE) == bank })
+    }
+
+    @Test
+    fun anAppFromBeforeThePhoneLockedIsntCoveredAsProtectionComesBack() {
+        // The same, but the bank was left for the keyguard long ago: stopped behind it.
+        vault.pauseProtection(null)
+        repeat(3) { step() }
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_PAUSED, bank)
+        event(ACTIVITY_STOPPED, bank)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
+        repeat(3) { step() }
+        started()
+        vault.resumeProtection()
+        repeat(10) { step(150) }
+        assertEquals(emptyList<String>(), covered(bank))
+        assertTrue(started().none { it.component?.className == lockScreen })
+    }
+
+    @Test
+    fun aSplitUnderALongScreensaverIsStillAskedForInOnePrompt() {
+        vault.setAppLock(chat, true)
+        LockStateTracker.onAppUnlocked(bank)
+        LockStateTracker.onAppUnlocked(chat)
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        started()
+        context.sendBroadcast(Intent(Intent.ACTION_DREAMING_STARTED))
+        step()
+        val behind = started().filter { it.component?.className == lockScreen && it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) }
+        val target = behind.single().getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE)!!
+        val other = if (target == bank) chat else bank
+        for (pkg in listOf(bank, chat)) {
+            event(ACTIVITY_PAUSED, pkg)
+            event(ACTIVITY_STOPPED, pkg)
+        }
+        lockScreenFor(target)
+        // It runs for minutes, with no keyguard at its end (Android's lock delay is longer).
+        step(5 * 60_000L)
+        context.sendBroadcast(Intent(Intent.ACTION_DREAMING_STOPPED))
+        step()
+        assertEquals(listOf(other), UsageWatchService.lockedAppsOnScreenWith(target))
+    }
+
+    @Test
+    fun aLockScreenCameraClosedSinceIsntCoveredAsThePhoneIsUnlocked() {
+        theLockScreenCameraOpensAndClosesOverTheKeyguard("$bank.SecureCameraActivity")
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).apply {
+            setKeyguardLocked(false)
+            setIsDeviceLocked(false)
+        }
+        context.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
+        repeat(3) { step() }
+        assertEquals(emptyList<String>(), covered(bank))
+        assertTrue(started().none { it.component?.className == lockScreen })
+        assertFalse(shield().isShowing)
+    }
+
+    @Test
+    fun whatALockScreenHidesIsStillKnownAfterTheScreenWakesAndGoesOffAgain() {
+        vault.setAppLock(chat, true)
+        LockStateTracker.onAppUnlocked(bank)
+        LockStateTracker.onAppUnlocked(chat)
+        event(ACTIVITY_RESUMED, bank)
+        event(ACTIVITY_RESUMED, chat)
+        step()
+        started()
+        val power = shadowOf(context.getSystemService(PowerManager::class.java))
+        power.setIsInteractive(false)
+        screenOffPhoneLocks()
+        val behind = started().filter { it.component?.className == lockScreen && it.getBooleanExtra(LockScreenActivity.EXTRA_BEHIND_KEYGUARD, false) }
+        val target = behind.single().getStringExtra(LockScreenActivity.EXTRA_LOCKED_PACKAGE)!!
+        val other = if (target == bank) chat else bank
+        // Under the keyguard both halves stop; the lock screen is up there. A notification wakes
+        // the screen, which then times out again: still locked, nothing new on screen.
+        for (pkg in listOf(bank, chat)) {
+            event(ACTIVITY_PAUSED, pkg)
+            event(ACTIVITY_STOPPED, pkg)
+        }
+        lockScreenFor(target)
+        power.setIsInteractive(true)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+        repeat(2) { step() }
+        power.setIsInteractive(false)
+        context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        repeat(2) { step() }
+        // The prompt, once the phone is unlocked, still asks for both.
+        assertEquals(listOf(other), UsageWatchService.lockedAppsOnScreenWith(target))
+        assertEquals(0, lockScreensFor(started(), other))
     }
 
     @Test
@@ -1505,5 +1931,20 @@ class CompatibilityEngineTest {
         assertFalse(LockStateTracker.isOwnTripActive())
         bioKeysScreenStops()
         assertFalse(LockStateTracker.isOwnAppUnlocked())
+    }
+
+    @Test
+    fun fullScreenSystemOverlayEndingForegroundAppExpiresItsSession() {
+        vault.setTimeoutMode(LockTimeoutMode.IMMEDIATE)
+        unlockBank()
+        event(ACTIVITY_PAUSED, bank)
+        event(ACTIVITY_RESUMED, "com.google.android.packageinstaller", "com.android.packageinstaller.PackageInstallerActivity")
+        event(ACTIVITY_STOPPED, bank)
+        step()
+        // Immediate hop to a verified system overlay stays valid briefly...
+        assertTrue(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
+        // ...but because onAppLeft ran once the bank stopped, staying inside the overlay ages out the hop.
+        step(LockStateTracker.HOP_MAX_MS + 1_000L)
+        assertFalse(LockStateTracker.isAppUnlocked(bank, LockTimeoutMode.IMMEDIATE))
     }
 }

@@ -36,6 +36,7 @@ import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.diagnostics.EngineTrace
 import com.android.BioKey.core.diagnostics.LatencyMarks
+import com.android.BioKey.core.security.FrontApp
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.ProtectionAlerts
 import com.android.BioKey.core.security.ProtectionEngine
@@ -47,9 +48,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import com.android.BioKey.core.bestEffort
 
 /**
  * Compatibility-mode engine: covers locked apps without the accessibility API.
@@ -82,6 +87,8 @@ class UsageWatchService : Service() {
         private const val NOTIFICATION_ID = 2001
         /** How often the foreground app is checked while the screen is on. */
         private const val POLL_MS = 150L
+        /** Slower cadence when nothing can be locked (paused, or 0 locked apps); vault changes wake immediately. */
+        private const val IDLE_POLL_MS = 1_000L
         /**
          * A poll that found nothing, while nothing waits on the clock ([isQuiet]), isn't handed to
          * the main thread, except every this many (about 0.6 s): those keep the checks that only
@@ -113,11 +120,20 @@ class UsageWatchService : Service() {
         private const val LOCK_SCREEN_CHECK_MS = 1_000L
         /** With sessions kept through a screen-off, how often the phone is asked whether it has locked ([checkPhoneLockInTheDark]). */
         private const val PHONE_LOCK_CHECK_MS = 2_000L
+        /** Upper bound for [checkPhoneLockInTheDark] once Smart Lock is confirmed holding the phone unlocked. */
+        private const val PHONE_LOCK_CHECK_MAX_MS = 15_000L
         private val LOCK_SCREEN_CLASS = LockScreenActivity::class.java.name
+
+        private val _running = MutableStateFlow(false)
+        /** Live compatibility-engine running state for Quick Settings tiles and UI observers. */
+        val running: StateFlow<Boolean> = _running.asStateFlow()
 
         @Volatile
         var isRunning: Boolean = false
-            private set
+            private set(value) {
+                field = value
+                _running.value = value
+            }
 
         /** A start was asked for and the service hasn't been created yet. */
         @Volatile
@@ -127,8 +143,25 @@ class UsageWatchService : Service() {
         @Volatile
         private var stopRequested = false
 
+        /** Android refused the last start its place in the foreground ([onCreate]): the next refusal isn't tried again. */
+        @Volatile
+        private var refusedOnce = false
+
         /** The running service, for [lockedAppsOnScreenWith]. Main thread. */
         private var instance: UsageWatchService? = null
+
+        /**
+         * The app in front, for "Lock this app": as the engine running last saw it ([FrontApp.last]).
+         * Compatibility mode with nothing to protect (paused, or no app locked yet) reads nothing
+         * ([UsageReader.read]), so it saw nothing: then usage access is asked now, for that tap,
+         * rather than every poll while there is nothing to lock.
+         */
+        fun appInFrontForTile(context: Context): String? {
+            if (!isRunning) return FrontApp.last
+            val vault = SecurityVault.getInstance(context)
+            val reading = vault.globalLockEnabledFlow.value && vault.getLockedPackages().isNotEmpty()
+            return if (reading) FrontApp.last else UsageReader.appInFrontNow(context)
+        }
 
         /**
          * The other locked apps on screen with [pkg], none of them unlocked (the other half of a
@@ -149,7 +182,7 @@ class UsageWatchService : Service() {
                 // Refused in the background (the accessibility engine handing over as it stops,
                 // say): Android 15 and later let an app holding "display over other apps" start
                 // one only while an overlay of its own shows. Once more, with one up.
-                if (Build.VERSION.SDK_INT >= 35 && Settings.canDrawOverlays(context)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && Settings.canDrawOverlays(context)) {
                     startUnderOverlay(context.applicationContext)
                     return
                 }
@@ -188,13 +221,13 @@ class UsageWatchService : Service() {
                     try {
                         ContextCompat.startForegroundService(app, Intent(app, UsageWatchService::class.java))
                         DiagnosticLog.log("Compatibility mode started under an overlay")
-                        main.postDelayed({ runCatching { windows?.removeViewImmediate(view) } }, OVERLAY_START_HOLD_MS)
+                        main.postDelayed({ bestEffort { windows.removeViewImmediate(view) } }, OVERLAY_START_HOLD_MS)
                     } catch (e: Exception) {
                         if (left > 0) {
                             main.postDelayed({ attempt(left - 1) }, OVERLAY_RETRY_MS)
                         } else {
                             failed(e.javaClass.simpleName)
-                            runCatching { windows?.removeViewImmediate(view) }
+                            bestEffort { windows.removeViewImmediate(view) }
                         }
                     }
                 }
@@ -219,6 +252,8 @@ class UsageWatchService : Service() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    /** Refused its place in the foreground, this service asked for another start before stopping ([onCreate]). */
+    private var startingAgain = false
     /** Usage queries are binder calls that can take a while: they run here, not where covers are drawn. */
     private lateinit var worker: HandlerThread
     private lateinit var workerHandler: Handler
@@ -293,7 +328,13 @@ class UsageWatchService : Service() {
             val batch = reader.read()
             if (EngineTrace.enabled) traceBatch(batch)
             if (shouldHandOver(batch)) handler.post { onBatch(batch) }
-            workerHandler.postDelayed(this, POLL_MS)
+            val nextDelay = if (batch.idle) {
+                val until = vault.pausedUntilFlow.value
+                if (until > 0L) (until - System.currentTimeMillis()).coerceIn(POLL_MS, IDLE_POLL_MS) else IDLE_POLL_MS
+            } else {
+                POLL_MS
+            }
+            workerHandler.postDelayed(this, nextDelay)
         }
     }
 
@@ -330,28 +371,55 @@ class UsageWatchService : Service() {
             stir()
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    val lockedNow = runCatching { deviceLockedNow() }.getOrNull()
+                    // The screen going off from the keyguard: the phone was locked before, and still is.
+                    val fromKeyguard = lockedNow != false && lockedAtLastLook
                     // Whatever order the broadcast reaches BioKey's receivers in: sessions end now,
                     // or, with the phone not locked yet, wait for it.
-                    LockStateTracker.onScreenTurnedOff(phoneLocked = runCatching { deviceLockedNow() }.getOrNull())
+                    LockStateTracker.onScreenTurnedOff(phoneLocked = lockedNow)
                     stopPolling()
                     // Waiting: the app in front is still there once the phone locks, and covered then.
                     val waiting = LockStateTracker.awaitingPhoneLock
-                    leftAtScreenOff = appInFront()?.takeIf { waiting }
+                    // The app left on screen: the one in front, unless the screen goes off from the
+                    // keyguard. There nothing new is left to cover: an app still over the keyguard
+                    // was let through (the lock-screen camera, which closes with the screen) or has
+                    // its lock screen already, and nothing comes forward as one closes, so the last
+                    // app heard of in front may be long gone. Nor the camera let through over a
+                    // keyguard that hadn't locked the phone (Smart Lock): it closes with the screen too.
+                    val left = appInFront()?.takeUnless { fromKeyguard || it == keyguardLetThrough }
+                    leftAtScreenOff = left?.takeIf { waiting }
                     // And what showed with it (a split screen's other half): asked for with it then.
                     // Paused ones too: as the screen times out, it dims first, and the apps on it pause.
-                    onScreenAtScreenOff = if (waiting) activities.visibleApps() + listOfNotNull(appInFront()) else emptySet()
+                    onScreenAtScreenOff = activities.visibleApps() + listOfNotNull(left)
                     forgetScreen(keepFront = waiting)
                     shield.hide()
-                    if (waiting) checkPhoneLockInTheDark()
+                    if (waiting) {
+                        checkPhoneLockInTheDark()
+                    } else {
+                        // The phone locked with the screen: the app left on it gets its lock screen
+                        // behind the keyguard now, as the accessibility engine's does, so unlocking
+                        // the phone shows that and never the app. After forgetScreen, which also
+                        // forgets what a lock screen hides.
+                        left?.let { coverBehindKeyguard(it, "on screen as the phone locked") }
+                        onScreenAtScreenOff = emptySet()
+                    }
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     dreaming = false
                     // Sessions kept through the screen-off: the phone locked meanwhile (or, unlocked
                     // again unseen, maybe) ends them; the first look then covers the app behind the keyguard.
                     if (intent.action == Intent.ACTION_SCREEN_ON) {
-                        LockStateTracker.onScreenOn(runCatching { deviceLockedNow() }.getOrDefault(true))
+                        val locked = runCatching { deviceLockedNow() }.getOrDefault(true)
+                        lockedAtLastLook = locked
+                        LockStateTracker.onScreenOn(locked)
+                        // Back within Android's lock delay: the apps are in use again, and what a
+                        // later lock finds on screen is what's there then, not what was at screen-off.
+                        // (Locked, the cover that follows still goes by it: [onLockAll].)
+                        if (!locked) forgetScreenOff()
                     } else {
+                        lockedAtLastLook = false
                         LockStateTracker.onUserPresent()
+                        forgetScreenOff()
                         // A lock screen waiting behind the keyguard prompts now, for what it hid then.
                         if (lockedAtLock.isNotEmpty() && LockScreenActivity.activeLockedTarget in lockedAtLock) {
                             lockedAtLockAt = SystemClock.elapsedRealtime()
@@ -359,9 +427,11 @@ class UsageWatchService : Service() {
                     }
                     if (checkPermissions()) wake()
                     // Unlocked from inside the lock-screen camera, say: it's covered now, not at the next look.
+                    // Only if it's still there: closed since (back to the keyguard), nothing came
+                    // forward to say so, and it's still the last app heard of in front.
                     if (intent.action == Intent.ACTION_USER_PRESENT) keyguardLetThrough?.let { app ->
                         keyguardLetThrough = null
-                        if (isRunning && foreground == app) handleForeground(app, foregroundClass)
+                        if (isRunning && foreground == app && activities.isVisible(app)) handleForeground(app, foregroundClass)
                     }
                 }
                 // A screensaver covers everything and ends every session (ScreenReceiver): there
@@ -374,14 +444,24 @@ class UsageWatchService : Service() {
                     // The app it came over, if locked: its lock screen goes up behind the
                     // keyguard now, so the screensaver ending never shows it.
                     // A lock screen already up: the app it's for.
-                    appInFront()?.let { coverBehindKeyguard(it, "on screen as a screensaver started") }
+                    val left = appInFront()
+                    // What shows with it (a split screen's other half) is asked for with it. Forgetting
+                    // the screen also forgets what a lock screen hides, so the cover comes after it.
+                    onScreenAtScreenOff = activities.resumedApps()
                     // The app in front is there again when it ends: kept, so it is covered then
                     // even if it doesn't report opening again (see recheck).
                     forgetScreen(keepFront = true)
+                    left?.let { coverBehindKeyguard(it, "on screen as a screensaver started") }
+                    onScreenAtScreenOff = emptySet()
                     shield.hide()
                 }
                 Intent.ACTION_DREAMING_STOPPED -> {
                     dreaming = false
+                    // The lock screen that waited under it asks now, for what it hid then, as one
+                    // behind the keyguard does when the phone is unlocked.
+                    if (lockedAtLock.isNotEmpty() && LockScreenActivity.activeLockedTarget in lockedAtLock) {
+                        lockedAtLockAt = SystemClock.elapsedRealtime()
+                    }
                     wake()
                 }
                 // Usage events carry wall-clock times: after the clock is set, read afresh from
@@ -412,7 +492,17 @@ class UsageWatchService : Service() {
             if (keyguardLocked()) {
                 // The phone locked with the screen on: the app on screen gets its lock screen
                 // behind the keyguard, so the keyguard going (a foldable unfolded) never shows it.
-                if (isInteractive()) appInFront()?.let { coverBehindKeyguard(it, "on screen as the phone locked") }
+                // Not one over the keyguard: the camera let through there, or an app whose lock
+                // screen is already up over it or on its way (an alarm ringing, say), which this
+                // would send behind the keyguard instead. On its way: its cover is up, or it is
+                // being watched for whether it stays over the keyguard (the tracker's own note
+                // of a lock screen asked for went with the sessions).
+                if (isInteractive()) {
+                    appInFront()?.takeUnless {
+                        it == keyguardLetThrough || LockScreenActivity.activeLockedTarget == it ||
+                            it in keyguardWaits || (shield.isShowing && shield.targetPackage == it)
+                    }?.let { coverBehindKeyguard(it, "on screen as the phone locked") }
+                }
                 return@post
             }
             foreground?.let { fg ->
@@ -504,6 +594,7 @@ class UsageWatchService : Service() {
         // A service started this way must be in the foreground within seconds, even one about to
         // stop again, or Android ends BioKey: this comes first.
         try {
+            ensureNotificationChannel()
             // "Special use" is a type from Android 14 on; before that the manifest's own type is
             // asked for, which is the same one.
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -513,13 +604,25 @@ class UsageWatchService : Service() {
             }
             startForeground(NOTIFICATION_ID, buildNotification(), type)
         } catch (e: Exception) {
-            // Refused (restarted by Android from the background, say): nothing can cover apps.
             Log.e(TAG, "Compatibility mode couldn't start: ${e.javaClass.simpleName}")
+            stopSelf()
+            // Refused: restarted by Android from the background (after a crash, say), which
+            // Android 15 and later allow an app holding "display over other apps" only while an
+            // overlay of its own shows. Once more, under one, as a start from the background is
+            // ([start]). Refused again, nothing can cover apps.
+            val again = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !refusedOnce && Settings.canDrawOverlays(this)
+            refusedOnce = true
+            if (again && runCatching { start(applicationContext) }.isSuccess) {
+                // This one's end mustn't take back the start now on its way ([onDestroy]).
+                startingAgain = true
+                DiagnosticLog.log("Compatibility engine was refused its place in the foreground: started again")
+                return
+            }
             DiagnosticLog.log("Compatibility engine couldn't start in the background")
             ProtectionAlerts.serviceStopped(this)
-            stopSelf()
             return
         }
+        refusedOnce = false
         vault = SecurityVault.getInstance(this)
         // A stop, or the accessibility engine taking over, can come before this service exists.
         if (BioKeyAccessibilityService.isRunning || !ProtectionEngine.shouldRunCompatibility(this)) {
@@ -564,17 +667,27 @@ class UsageWatchService : Service() {
         registerForUnlocks(screenReceiver)
         LockStateTracker.addLockAllListener(onLockAll)
         LockStateTracker.addLockAbandonedListener(onLockAbandoned)
-        runCatching {
+        bestEffort {
             appOps.startWatchingMode(AppOpsManager.OPSTR_GET_USAGE_STATS, packageName, opListener)
             appOps.startWatchingMode(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, packageName, opListener)
         }
         isRunning = true
         instance = this
         pauseWatch.launch {
-            // Paused, resumed, or the pause's end set (just after protection goes off).
+            // Paused, resumed, or the pause's end set: update notification and wake idle poller.
             val vault = SecurityVault.getInstance(this@UsageWatchService)
             merge(vault.globalLockEnabledFlow.drop(1), vault.pausedUntilFlow.drop(1)).collect {
-                if (isRunning) runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification()) }
+                if (isRunning) {
+                    bestEffort { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification()) }
+                    wakeIdlePoller()
+                }
+            }
+        }
+        pauseWatch.launch {
+            // Locked set changed: only wake idle poller (notification text doesn't list locked apps).
+            val vault = SecurityVault.getInstance(this@UsageWatchService)
+            vault.lockedAppsFlow.drop(1).collect {
+                if (isRunning) wakeIdlePoller()
             }
         }
         ProtectionAlerts.serviceRestored(this)
@@ -594,7 +707,13 @@ class UsageWatchService : Service() {
         super.onConfigurationChanged(newConfig)
         // Dark theme, wallpaper colours or rotation: the cover must keep matching the lock screen's.
         if (::shield.isInitialized) shield.onConfigurationChanged()
-        if (::vault.isInitialized && AppInfoCache.onConfiguration(newConfig)) AppInfoCache.reload(this, vault.getLockedPackages())
+        if (::vault.isInitialized) {
+            when (AppInfoCache.onConfigurationChange(newConfig)) {
+                AppInfoCache.ConfigChange.FULL -> AppInfoCache.reload(this, vault.getLockedPackages())
+                AppInfoCache.ConfigChange.THEME_ONLY -> AppInfoCache.refreshSchemes(this, vault.getLockedPackages())
+                AppInfoCache.ConfigChange.NONE -> Unit
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -602,15 +721,15 @@ class UsageWatchService : Service() {
         isRunning = false
         if (instance === this) instance = null
         pauseWatch.cancel()
-        startPending = false
+        if (!startingAgain) startPending = false
         stopRequested = false
         if (wasRunning) {
             stopPolling()
             handler.removeCallbacksAndMessages(null)
-            runCatching { appOps.stopWatchingMode(opListener) }
+            bestEffort { appOps.stopWatchingMode(opListener) }
             LockStateTracker.removeLockAllListener(onLockAll)
             LockStateTracker.removeLockAbandonedListener(onLockAbandoned)
-            runCatching { unregisterReceiver(screenReceiver) }
+            bestEffort { unregisterReceiver(screenReceiver) }
             worker.quitSafely()
             shield.destroy()
             if (!permissionLost) {
@@ -658,15 +777,23 @@ class UsageWatchService : Service() {
      * it) whether it has, while the screen stays off (no polls run then): locked, every session
      * ends and the app left in front is covered behind the keyguard ([onLockAll]).
      */
+    private var phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
+
     private fun checkPhoneLockInTheDark() {
+        phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
         handler.removeCallbacks(phoneLockCheck)
-        handler.postDelayed(phoneLockCheck, PHONE_LOCK_CHECK_MS)
+        handler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
     }
 
     private val phoneLockCheck: Runnable = Runnable {
         if (!isRunning || !LockStateTracker.awaitingPhoneLock || isInteractive()) return@Runnable
         LockStateTracker.onDeviceLockState(deviceLockedNow()) { !isInteractive() && keyguardLocked() }
-        if (LockStateTracker.awaitingPhoneLock) handler.postDelayed(phoneLockCheck, PHONE_LOCK_CHECK_MS)
+        if (LockStateTracker.awaitingPhoneLock) {
+            if (LockStateTracker.isTrustedKeyguardSeen) {
+                phoneLockCheckDelay = (phoneLockCheckDelay * 2).coerceAtMost(PHONE_LOCK_CHECK_MAX_MS)
+            }
+            handler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+        }
     }
 
     /** The screen is back (on, unlocked, out of a screensaver): look now, at what happened shortly before too. */
@@ -680,10 +807,17 @@ class UsageWatchService : Service() {
     private fun appInFront(): String? =
         if (foreground == packageName) lockScreenTarget.takeIf { foregroundClass == LOCK_SCREEN_CLASS } else foreground
 
+    /** The screen is in use again: what was on it as it went off ([leftAtScreenOff], [onScreenAtScreenOff]) says nothing any more. */
+    private fun forgetScreenOff() {
+        leftAtScreenOff = null
+        onScreenAtScreenOff = emptySet()
+    }
+
     /**
-     * [pkg] was in front as a screensaver came over it, or as the phone locked with the screen on
-     * (Lockdown, a foldable folded): locked, its lock screen starts behind the keyguard now (no
-     * cover: that would show over the screensaver), as the accessibility engine's.
+     * [pkg] was in front as the phone locked (with the screen, in the dark after it, or with the
+     * screen still on: Lockdown, a foldable folded) or as a screensaver came over it: locked, its
+     * lock screen starts behind the keyguard now (no cover: that would show over the keyguard or
+     * the screensaver), as the accessibility engine's.
      */
     private fun coverBehindKeyguard(pkg: String, why: String) {
         if (pkg == packageName || ForegroundRules.isLauncher(this, pkg) || !vault.isAppLocked(pkg) ||
@@ -693,15 +827,25 @@ class UsageWatchService : Service() {
         LockStateTracker.setRegularLockPending(pkg)
         // What it hides behind the keyguard: the apps on screen with it (a split screen's other half),
         // now or, after a screen-off that waited for the phone to lock, as it went off. Its prompt,
-        // once the phone is unlocked, asks for them all at once ([lockedOnScreenWith]).
-        lockedAtLock = activities.resumedApps() + onScreenAtScreenOff + pkg
+        // once the phone is unlocked, asks for them all at once ([lockedOnScreenWith]). Its lock
+        // screen up already (asked for before the screen went off): what that one hides, stopped
+        // under it since, still counts.
+        val hiddenAlready = if (LockScreenActivity.activeLockedTarget == pkg) lockedAtLock else emptySet()
+        lockedAtLock = hiddenAlready + activities.resumedApps() + onScreenAtScreenOff + pkg
         lockedAtLockAt = SystemClock.elapsedRealtime()
         onScreenAtScreenOff = emptySet()
         if (!LockLauncher.launch(this, pkg, isSelfProtection = false, behindKeyguard = true)) noBehindKeyguard(pkg)
     }
 
-    /** The apps on screen as the screen went off with sessions kept until the phone locks ([coverBehindKeyguard]). */
+    /**
+     * The apps on screen as the screen went off or a screensaver started, for the lock screen
+     * then started behind the keyguard to ask for with its own ([coverBehindKeyguard], which takes
+     * them): by then nothing else says what was on screen ([forgetScreen]).
+     */
     private var onScreenAtScreenOff: Set<String> = emptySet()
+
+    /** Raw package of the most recent floating system overlay resumed over [foreground]. */
+    private var lastFloatingPkg: String? = null
 
     /** Nothing known about the screen holds any more, except, with [keepFront], which app is in front. */
     private fun forgetScreen(keepFront: Boolean = false) {
@@ -710,6 +854,7 @@ class UsageWatchService : Service() {
             foregroundClass = null
             lockScreenTarget = null
         }
+        lastFloatingPkg = null
         activities.clear()
         sideVisible.clear()
         pausedBehind.clear()
@@ -719,7 +864,10 @@ class UsageWatchService : Service() {
         deferred = null
         frontSeeThrough = false
         keyguardLetThrough = null
-        lockedAtLock = emptySet()
+        // What a lock screen still up hides stays known for as long as it is up (it asks for them
+        // with its own app once the phone is unlocked): the screen waking and going off again
+        // behind the keyguard changes nothing under it.
+        if (LockScreenActivity.activeLockedTarget !in lockedAtLock) lockedAtLock = emptySet()
     }
 
     // -------------------------------------------------------------------------------------------
@@ -758,8 +906,17 @@ class UsageWatchService : Service() {
         Log.d(TAG, "An activity event was first read $late ms after it happened (the latest so far)")
     }
 
+    /**
+     * Whether the phone was locked at this engine's last look with the screen on (a poll, the
+     * screen coming on, the phone being unlocked): a lock that comes with the screen going off
+     * isn't in it until the screen is back. Tells a screen going off from the keyguard from one
+     * that locks the phone, whichever of BioKey's receivers the screen-off reaches first.
+     */
+    private var lockedAtLastLook = false
+
     private fun applyBatch(batch: Batch) {
         if (batch.epoch != epoch || !isRunning || permissionLost) return
+        lockedAtLastLook = batch.deviceLocked
         LockStateTracker.onDeviceLockState(batch.deviceLocked)
         batch.missing?.let {
             onPermissionLost(it)
@@ -822,8 +979,13 @@ class UsageWatchService : Service() {
         activities.prune(batch.from)
         // Whether the keyguard is up is asked only once something would be covered (a binder call).
         val screenLocked = lazy(LazyThreadSafetyMode.NONE) { batch.deviceLocked || keyguardLocked() }
-        // A look back from behind the keyguard is about before the phone was locked: nothing to cover.
-        if (batch.fresh && screenLocked.value) return
+        // A look back from behind the keyguard is about before the phone was locked: nothing to
+        // cover. Except an app still resumed: nothing is, behind a keyguard, so it is showing
+        // over it (navigation, a call), and is seen to as if it had just come forward there.
+        if (batch.fresh && screenLocked.value) {
+            newest?.takeIf { e -> e.app?.let(activities::isResumed) == true }?.let(::handleForeground)
+            return
+        }
         // An unlocked app back on screen is in use before anything else is looked at: one that
         // hopped to BioKey's lock screen from beside the app in front (split screen) comes back
         // with that app, which may well be the newer resume, and mustn't have its hop ended, as
@@ -890,7 +1052,11 @@ class UsageWatchService : Service() {
     private fun isFloating(event: UsageEvent) =
         event.app == null || (event.pkg == PKG_PLAY_STORE && !vault.isAppLocked(PKG_PLAY_STORE))
 
-    private fun handleForeground(event: UsageEvent) = handleForeground(event.app, event.cls, isFloating(event))
+    private fun handleForeground(event: UsageEvent) {
+        val floating = isFloating(event)
+        lastFloatingPkg = if (floating) event.pkg else null
+        handleForeground(event.app, event.cls, floating)
+    }
 
     private fun handleForeground(pkg: String?, activityClass: String?, floating: Boolean = false) {
         if (pkg != null && pkg != packageName) endOwnTrips(pkg)
@@ -1001,7 +1167,7 @@ class UsageWatchService : Service() {
      */
     private fun endOwnTrips(pkg: String) {
         if (LockStateTracker.isOwnPickerActive() && pkg !in ForegroundRules.DOCUMENTS_UI) LockStateTracker.lockOwnApp()
-        if (!SelfProtectionDetector.isHostPackage(pkg) && LockStateTracker.isExternalNavigationActive()) LockStateTracker.lockOwnApp()
+        if (!SelfProtectionDetector.isHostPackage(this, pkg) && LockStateTracker.isExternalNavigationActive()) LockStateTracker.lockOwnApp()
         if (!LockStateTracker.isOwnLockScreenHopFor(pkg) && !isOwnScreenResumed() && LockStateTracker.isOwnLockScreenHopActive()) {
             LockStateTracker.lockOwnApp()
         }
@@ -1045,7 +1211,7 @@ class UsageWatchService : Service() {
                 if (activities.isResumed(pkg)) {
                     sideVisible.putIfAbsent(pkg, false)
                 } else {
-                    pausedBehind.getOrPut(pkg) { SystemClock.elapsedRealtime() }
+                    pausedBehind.putIfAbsent(pkg, SystemClock.elapsedRealtime())
                 }
             }
             return
@@ -1054,7 +1220,7 @@ class UsageWatchService : Service() {
             activities.isResumed(pkg) -> lock(pkg, "on screen beside another app")
             frontSeeThrough -> lock(pkg, "opened under a dialog")
             // Paused behind another app: covered unless it stops, which says the one in front hides it.
-            else -> pausedBehind.getOrPut(pkg) { SystemClock.elapsedRealtime() }
+            else -> pausedBehind.putIfAbsent(pkg, SystemClock.elapsedRealtime())
         }
     }
 
@@ -1065,6 +1231,15 @@ class UsageWatchService : Service() {
      * covered.
      */
     private fun reconcile(screenLocked: Lazy<Boolean>) {
+        // Full-screen floating overlay (e.g. Digital Wellbeing, Permission Controller) replaced the
+        // foreground app: Android emits ACTIVITY_STOPPED for [foreground] while [handleForeground]
+        // ignored the floating resume, so start session aging/hop countdown just like SessionRules.
+        val fg = foreground
+        if (fg != null && fg != packageName && vault.isAppLocked(fg) &&
+            LockStateTracker.isAppUnlocked(fg, vault.getTimeoutMode(fg)) && activities.isGone(fg)
+        ) {
+            LockStateTracker.onAppLeft(fg, vault.getTimeoutMode(fg), hopTo(lastFloatingPkg, null, fg))
+        }
         for ((pkg, mayHop) in sideVisible.toList()) {
             if (pkg == foreground) {
                 sideVisible -= pkg
@@ -1526,15 +1701,22 @@ class UsageWatchService : Service() {
     private fun notificationText(): String {
         if (protecting()) return getString(R.string.compat_notification_text)
         val until = runCatching { SecurityVault.getInstance(this).pausedUntilFlow.value }.getOrDefault(0L)
-        return if (until > 0L) {
-            getString(R.string.home_paused_until, android.text.format.DateFormat.getTimeFormat(this).format(java.util.Date(until)))
-        } else getString(R.string.home_paused_body)
+        return com.android.BioKey.feature.main.pausedBody(this, until)
     }
 
     /** The notification says whether apps are locked or paused: as that changes, it does. */
     private val pauseWatch = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private fun buildNotification(): Notification {
+    private fun wakeIdlePoller() {
+        if (polling) workerHandler.post {
+            if (polling && handedOverIdle) {
+                workerHandler.removeCallbacks(pollTask)
+                workerHandler.postDelayed(pollTask, POLL_MS)
+            }
+        }
+    }
+
+    private fun ensureNotificationChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         // Created, or its name and description updated (Android keeps the owner's importance).
         nm.createNotificationChannel(
@@ -1543,6 +1725,9 @@ class UsageWatchService : Service() {
                 setShowBadge(false)
             }
         )
+    }
+
+    private fun buildNotification(): Notification {
         val open = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),

@@ -11,6 +11,7 @@ import com.android.BioKey.core.security.UnlockAttempts.Ending
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -55,11 +56,9 @@ class UnlockAttemptsTest {
 
     @After
     fun restore() {
-        UnlockAttempts.clock = System::currentTimeMillis
-        TrustedClock.wall = System::currentTimeMillis
-        TrustedClock.elapsed = android.os.SystemClock::elapsedRealtime
-        TrustedClock.resetForTests()
+        TestClocks.restore()
         UnlockAttempts.resetForTests()
+        ProtectionGaps.resetForTests()
     }
 
     private val kept get() = UnlockAttempts.attempts.value
@@ -99,7 +98,7 @@ class UnlockAttemptsTest {
         val p = Prompt()
         p.miss(); pass(5_000L); p.miss(); pass(5_000L); p.miss()
         assertEquals(3, kept.single().failures)
-        assertEquals("3 tries didn't match", UnlockAttempts.describe(context, kept.single()))
+        assertEquals("3 tries didn’t match", UnlockAttempts.describe(context, kept.single()))
     }
 
     @Test
@@ -152,6 +151,46 @@ class UnlockAttemptsTest {
         pass(UnlockAttempts.OWNER_RETRY_MS)
         told()
         assertEquals(1, notifications.allNotifications.size)
+    }
+
+    @Test
+    fun thePassphraseSaysItWasTheOwnerAsAFaceDoes() {
+        // Wrong passphrases, then the right one, on the same lock screen: the owner's own.
+        val p = Prompt()
+        p.miss(); p.miss()
+        UnlockAttempts.onUnlocked(context, bank, "Bank", biometric = false, ownMisses = p.own, passphrase = true)
+        assertTrue(kept.isEmpty())
+    }
+
+    @Test
+    fun someoneElsesMissesAreKeptWhenThePassphraseThenOpensIt() {
+        Prompt().apply { miss(); miss(); miss() }
+        pass(90_000L)
+        UnlockAttempts.onUnlocked(context, bank, "Bank", biometric = false, passphrase = true)
+        val attempt = kept.single()
+        assertEquals(Ending.PASSPHRASE, attempt.ending)
+        assertFalse("answered by the owner's passphrase: not notified", attempt.notifiable)
+        assertTrue(UnlockAttempts.describe(context, attempt).endsWith("then opened with your passphrase"))
+    }
+
+    @Test
+    fun aPassphraseUnlockIsNeverNotedAsAScreenLockOne() {
+        UnlockAttempts.setScreenLockUnlocks(context, true)
+        UnlockAttempts.onUnlocked(context, bank, "Bank", biometric = false, passphrase = true)
+        assertTrue(kept.isEmpty())
+    }
+
+    @Test
+    fun aRecordOpenedWithThePassphraseIsReadBackAfterARestart() {
+        Prompt().apply { miss() }
+        pass(90_000L)
+        UnlockAttempts.onUnlocked(context, bank, "Bank", biometric = false, passphrase = true)
+        UnlockAttempts.resetForTests()
+        UnlockAttempts.clock = { now }
+        UnlockAttempts.elapsed = { sinceBoot }
+        UnlockAttempts.bootCount = { 3 }
+        UnlockAttempts.load(context)
+        assertEquals(Ending.PASSPHRASE, kept.single().ending)
     }
 
     @Test
@@ -263,8 +302,7 @@ class UnlockAttemptsTest {
             UnlockAttempts.markSeen(context)
             assertTrue(UnlockAttempts.seenSeq(context) >= seq)
         } finally {
-            ProtectionGaps.clock = TrustedClock::now
-            ProtectionGaps.elapsed = android.os.SystemClock::elapsedRealtime
+            ProtectionGaps.restoreHooksForTests()
         }
     }
 
@@ -278,8 +316,7 @@ class UnlockAttemptsTest {
     }
 
     private fun restoreGapClocks() {
-        ProtectionGaps.clock = TrustedClock::now
-        ProtectionGaps.elapsed = android.os.SystemClock::elapsedRealtime
+        ProtectionGaps.restoreHooksForTests()
     }
 
     @Test
@@ -336,6 +373,34 @@ class UnlockAttemptsTest {
             }
             assertTrue(ProtectionGaps.gaps.value.any { it.kind == ProtectionGaps.Kind.BIOMETRICS_CHANGED })
             assertTrue(UnlockAttempts.holding(context))
+        } finally {
+            restoreGapClocks()
+        }
+    }
+
+    @Test
+    fun overTheLimitItIsTheMiddleThatGoesNotTheOldestOrTheNewest() {
+        with(UnlockAttempts) {
+            val newestFirst = (10 downTo 1).toList()
+            assertEquals(newestFirst, newestFirst.endsOf(10))
+            assertEquals(listOf(10, 9, 8, 2, 1), newestFirst.endsOf(5))
+            assertEquals(listOf(10, 9, 2, 1), newestFirst.endsOf(4))
+            assertEquals(emptyList<Int>(), newestFirst.endsOf(0))
+        }
+    }
+
+    @Test
+    fun aFloodOfRecordsDoesntPushOutTheOldestUnseenOne() {
+        // What happened first is what a flood would be made to hide: it stays, and so does the latest.
+        try {
+            ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, ProtectionGaps.Change.LOCK_OFF.encode("Signal"))
+            repeat(UnlockAttempts.MAX_UNSEEN + 20) {
+                ProtectionGaps.recordEvent(context, ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK, ProtectionGaps.Change.LOCK_OFF.encode("App $it"))
+            }
+            val details = ProtectionGaps.gaps.value.map { it.detail }
+            assertTrue(details.any { it == ProtectionGaps.Change.LOCK_OFF.encode("Signal") })
+            assertTrue(details.any { it == ProtectionGaps.Change.LOCK_OFF.encode("App ${UnlockAttempts.MAX_UNSEEN + 19}") })
+            assertEquals(UnlockAttempts.MAX_UNSEEN, ProtectionGaps.gaps.value.size)
         } finally {
             restoreGapClocks()
         }
@@ -404,18 +469,46 @@ class UnlockAttemptsTest {
             UnlockAttempts.markSeen(context)
             assertTrue(UnlockAttempts.seenSeq(context) >= seq)
         } finally {
-            ProtectionGaps.clock = TrustedClock::now
-            ProtectionGaps.elapsed = android.os.SystemClock::elapsedRealtime
+            ProtectionGaps.restoreHooksForTests()
         }
+    }
+
+    /** The owner switches [channel] off, or back on, in Android's settings. */
+    private fun switchChannel(channel: String, on: Boolean) {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            nm.getNotificationChannel(channel).apply { importance = if (on) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_NONE }
+        )
     }
 
     @Test
     fun aMutedChannelTellsNothingAndCountsNothingAsTold() {
         UnlockAttempts.ensureChannel(context)
-        val nm = context.getSystemService(NotificationManager::class.java)
-        nm.getNotificationChannel(UnlockAttempts.CHANNEL_ID).importance.let { }
-        nm.createNotificationChannel(nm.getNotificationChannel(UnlockAttempts.CHANNEL_ID).apply { importance = NotificationManager.IMPORTANCE_NONE })
+        assertFalse(UnlockAttempts.channelMuted(context))
+        switchChannel(UnlockAttempts.CHANNEL_ID, on = false)
         assertTrue(UnlockAttempts.channelMuted(context))
+        assertEquals(UnlockAttempts.CHANNEL_ID, UnlockAttempts.mutedChannel(context))
+        Prompt().miss()
+        pass(UnlockAttempts.OWNER_RETRY_MS + 1_000L)
+        told()
+        assertTrue("nothing is posted on a channel switched off", notifications.allNotifications.isEmpty())
+        // Switched back on: the miss wasn't counted as told, so it is told now, as new.
+        switchChannel(UnlockAttempts.CHANNEL_ID, on = true)
+        assertNull(UnlockAttempts.mutedChannel(context))
+        told()
+        assertEquals(1, notifications.allNotifications.size)
+    }
+
+    @Test
+    fun theProtectionAlertsChannelSwitchedOffIsSaidToo() {
+        // Home's card and the Settings row go by either channel: the alert that app locking
+        // stopped comes on this one.
+        UnlockAttempts.ensureChannel(context)
+        com.android.BioKey.core.security.ProtectionAlerts.ensureChannels(context)
+        assertNull(UnlockAttempts.mutedChannel(context))
+        switchChannel(com.android.BioKey.core.security.ProtectionAlerts.CHANNEL_ID, on = false)
+        assertTrue(UnlockAttempts.channelMuted(context))
+        assertEquals(com.android.BioKey.core.security.ProtectionAlerts.CHANNEL_ID, UnlockAttempts.mutedChannel(context))
     }
 
     @Test

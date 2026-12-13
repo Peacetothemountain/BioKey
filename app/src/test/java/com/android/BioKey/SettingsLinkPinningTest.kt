@@ -32,7 +32,7 @@ class SettingsLinkPinningTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
     @Before
-    fun reset() = LockStateTracker.lockAll()
+    fun reset() = LockStateTracker.resetForTests()
 
     private fun handler(pkg: String, cls: String, system: Boolean, exported: Boolean = true) = ResolveInfo().apply {
         activityInfo = ActivityInfo().apply {
@@ -124,6 +124,39 @@ class SettingsLinkPinningTest {
     }
 
     @Test
+    fun turningOnOpensBioKeysOwnPageOnlyWhereSettingsLetsItAndElsePicksItOutInTheList() {
+        val details = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+        val list = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        val pm = shadowOf(context.packageManager)
+        // As on Pixel: the page for one service is kept for app stores, behind a permission BioKey can't hold.
+        pm.addResolveInfoForIntent(details, handler("com.android.settings", "com.android.settings.A11yDetails", system = true).apply {
+            activityInfo.permission = "android.permission.OPEN_ACCESSIBILITY_DETAILS_SETTINGS"
+        })
+        pm.addResolveInfoForIntent(list, handler("com.android.settings", "com.android.settings.A11yList", system = true))
+
+        assertFalse(IntentNavigationHelper.opensOwnAccessibilityPage(context))
+        assertTrue(IntentNavigationHelper.openAccessibilitySettings(context))
+        val started = nextStarted()
+        assertEquals("com.android.settings.A11yList", started.component?.className)
+        // BioKey's entry is picked out: its key is the service's name.
+        val entry = com.android.BioKey.core.FeatureLinks.accessibilityServiceName(context)
+        assertEquals(entry, started.getStringExtra(":settings:fragment_args_key"))
+        assertEquals(entry, started.getBundleExtra(":settings:show_fragment_args")?.getString(":settings:fragment_args_key"))
+    }
+
+    @Test
+    fun whereSettingsOpensBioKeysOwnAccessibilityPageItGoesThere() {
+        val details = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+        shadowOf(context.packageManager)
+            .addResolveInfoForIntent(details, handler("com.android.settings", "com.android.settings.A11yDetails", system = true))
+        assertTrue(IntentNavigationHelper.opensOwnAccessibilityPage(context))
+        assertTrue(IntentNavigationHelper.openAccessibilitySettings(context))
+        val started = nextStarted()
+        assertEquals("com.android.settings.A11yDetails", started.component?.className)
+        assertEquals(com.android.BioKey.core.FeatureLinks.accessibilityServiceName(context), started.getStringExtra(Intent.EXTRA_COMPONENT_NAME))
+    }
+
+    @Test
     fun aPageSettingsKeepsToItselfIsNeitherOfferedNorOpened() {
         // Pixel's private space page: listed by the package manager, but not exported, so opening
         // it fails with "Permission Denial". It isn't offered, and the cascade goes on past it.
@@ -140,5 +173,26 @@ class SettingsLinkPinningTest {
     fun privateSpaceIsOfferedOnlyWhereItsPageAnswers() {
         // Pixel's Settings doesn't let other apps open it: nothing answers, nothing is offered.
         assertFalse(IntentNavigationHelper.hasPrivateSpacePage(context))
+    }
+
+    @Test
+    fun openingAWebPageDoesNotGrantExternalNavigationOrSelfProtection() {
+        LockStateTracker.onOwnAppUnlocked()
+        IntentNavigationHelper.openWebPage(context, IntentNavigationHelper.PRIVACY_POLICY_URL)
+        assertFalse(LockStateTracker.isExternalNavigationActive())
+        assertFalse(LockStateTracker.isSelfProtectionGranted())
+    }
+
+    @Test
+    fun openingAnotherAppsNotificationSettingsDoesNotPreAuthorizeSelfProtection() {
+        val notif = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        shadowOf(context.packageManager).addResolveInfoForIntent(
+            notif,
+            handler("com.android.settings", "com.android.settings.NotificationAppDetails", system = true)
+        )
+        LockStateTracker.onOwnAppUnlocked()
+        assertTrue(IntentNavigationHelper.openAppNotificationSettings(context, "com.example.other"))
+        assertTrue(LockStateTracker.isExternalNavigationActive())
+        assertFalse(LockStateTracker.isSelfProtectionGranted())
     }
 }

@@ -6,15 +6,17 @@ import android.content.Intent
 import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.security.ProtectionAlerts
 import com.android.BioKey.core.security.ProtectionEngine
 import com.android.BioKey.core.security.SecurityVault
-import java.util.concurrent.Executors
 
 /**
- * Warms up settings after boot or an app update.
+ * After a restart or an update of BioKey: starts the engine that should run (compatibility mode;
+ * Android connects the accessibility service itself), gives one a few seconds to come up, and
+ * alerts if none does ([ProtectionAlerts.serviceStopped]). Nothing before the phone's first unlock.
  */
 class BioKeyBootReceiver : BroadcastReceiver() {
 
@@ -23,9 +25,7 @@ class BioKeyBootReceiver : BroadcastReceiver() {
         /** How long an engine gets to come up, well inside the broadcast's time limit. */
         private const val START_WAIT_MS = 5_000L
         private const val START_POLL_MS = 200L
-        private val bootExecutor = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "biokey-boot-worker").apply { isDaemon = true }
-        }
+        private val bootExecutor = BioKeyExecutors.housekeeping
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -64,7 +64,7 @@ class BioKeyBootReceiver : BroadcastReceiver() {
                     if (!protecting) ProtectionAlerts.serviceStopped(appContext, now = true)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to complete boot initialization", e)
+                Log.e(TAG, "Failed to complete boot initialization: ${e.javaClass.simpleName}")
             } finally {
                 pending.finish()
             }

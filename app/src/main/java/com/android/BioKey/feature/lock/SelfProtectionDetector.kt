@@ -12,7 +12,6 @@ import com.android.BioKey.R
  * Recognises system screens that specifically target BioKey and could switch it off:
  * - BioKey's App info / Storage pages (XML and Android 14-17 Jetpack Compose SPA)
  * - BioKey's Accessibility service detail page and stop confirmation dialog
- * - BioKey's Notification access / Special app access detail page and revoke dialog
  * - Package installer uninstall confirmation dialog for BioKey
  *
  * Multi-app list screens (Settings -> Apps, See all apps, Accessibility list, Special app access
@@ -52,12 +51,18 @@ internal class SelfProtectionDetector(private val service: BioKeyAccessibilitySe
             "com.huawei.systemmanager"
         )
 
+        internal val hostPackages: Set<String> get() = HOST_PACKAGES
+
         /**
          * Settings, installers, permission and security apps: where BioKey's own pages are, and
          * where a settings trip BioKey started may lead
          * ([com.android.BioKey.core.security.LockStateTracker.beginExternalNavigation]).
-         * For both engines.
+         * Verifies system/store provenance so sideloaded APKs cannot squat unclaimed OEM names.
          */
+        fun isHostPackage(context: Context, pkg: String): Boolean =
+            pkg in HOST_PACKAGES && ForegroundRules.isVerifiedHostProvenance(context, pkg)
+
+        /** Raw package-name check for unit tests that operate without a PackageManager. */
         fun isHostPackage(pkg: String) = pkg in HOST_PACKAGES
 
         /** Android's own confirm-your-PIN and biometric screens (also used outside self-protection). */
@@ -185,9 +190,8 @@ internal class SelfProtectionDetector(private val service: BioKeyAccessibilitySe
 
         /**
          * A single node that is itself a control or prompt for one service: "Use BioKey App Lock
-         * Service", "Stop BioKey App Lock Service?", "BioKey App Lock Service shortcut", "Turn
-         * off notification access for BioKey notification shield?". [togglePrompts] are the
-         * device's own Settings strings for them, in the phone's language.
+         * Service", "Stop BioKey App Lock Service?", "BioKey App Lock Service shortcut".
+         * [togglePrompts] are the device's own Settings strings for them, in the phone's language.
          */
         internal fun isControlPrompt(text: String, togglePrompts: Set<String>): Boolean {
             val lower = text.trim().lowercase()

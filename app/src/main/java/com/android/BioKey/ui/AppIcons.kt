@@ -24,12 +24,15 @@ object AppIcons {
         val size = sizePx.coerceAtLeast(1)
         val out = createBitmap(size, size)
         val canvas = Canvas(out)
-        val clip = Path().apply { addCircle(size / 2f, size / 2f, size / 2f, Path.Direction.CW) }
         if (drawable is AdaptiveIconDrawable) {
+            val clip = Path().apply { addCircle(size / 2f, size / 2f, size / 2f, Path.Direction.CW) }
             val extra = (size * ADAPTIVE_EXTRA).toInt()
             canvas.withClip(clip) {
-                for (layer in listOf(drawable.background, drawable.foreground)) {
-                    layer ?: continue
+                drawable.background?.let { layer ->
+                    layer.setBounds(-extra, -extra, size + extra, size + extra)
+                    layer.draw(this)
+                }
+                drawable.foreground?.let { layer ->
                     layer.setBounds(-extra, -extra, size + extra, size + extra)
                     layer.draw(this)
                 }

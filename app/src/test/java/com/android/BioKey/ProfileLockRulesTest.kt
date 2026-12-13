@@ -467,6 +467,65 @@ class ProfileLockRulesTest {
         assertEquals(LockTimeoutMode.ON_SCREEN_OFF, vault.getTimeoutMode(chat))
     }
 
+    @Test
+    fun profileResortFixesMisplacedFinanceRemovesUtilitiesAndLeavesCustomProfilesAlone() {
+        val vault = freshVault()
+        val calc = "com.google.android.calculator"
+        val bofa = "com.infonow.bofa"
+        val auth = "com.x8bit.bitwarden"
+        val customApp = "com.example.custom"
+        val manualApp = "com.example.manual"
+
+        // Simulate an older buggy auto-sort: Finance & Auth & Calculator all dumped in Work.
+        vault.addAppsToProfile(SecurityProfile.PRESET_WORK, listOf(calc, bofa, auth))
+        // Plus a custom profile and a standalone manually-locked app outside any profile.
+        val customProfile = vault.createProfile("Gaming", "folder")
+        vault.addAppsToProfile(customProfile.id, listOf(customApp))
+        vault.setAppLock(manualApp, true)
+
+        val installed = listOf(
+            calc to AppCategory.SYSTEM,
+            bofa to AppCategory.FINANCE,
+            auth to AppCategory.AUTH,
+            chat to AppCategory.SOCIAL,
+            customApp to AppCategory.GENERAL,
+            manualApp to AppCategory.GENERAL
+        )
+
+        val plan = vault.planProfileResort(installed)
+        assertEquals(setOf(calc), plan.removals)
+        assertEquals(listOf(bofa to SecurityProfile.PRESET_FINANCE, auth to SecurityProfile.PRESET_PERSONAL), plan.moves)
+        assertEquals(listOf(chat to SecurityProfile.PRESET_SOCIAL), plan.additions)
+        assertTrue(vault.unlocksAny(plan))
+
+        val versionBefore = vault.bulkMutationVersion.value
+        vault.applyProfileResort(plan)
+        assertEquals(versionBefore + 1, vault.bulkMutationVersion.value)
+
+        // Calculator is removed from Work and unlocked.
+        assertEquals(null, vault.profileOf(calc))
+        assertFalse(vault.isAppLocked(calc))
+        // Finance moved from Work -> Finance (stays locked).
+        assertEquals(SecurityProfile.PRESET_FINANCE, vault.profileOf(bofa)?.id)
+        assertTrue(vault.isAppLocked(bofa))
+        // Password manager moved from Work -> Personal (stays locked).
+        assertEquals(SecurityProfile.PRESET_PERSONAL, vault.profileOf(auth)?.id)
+        assertTrue(vault.isAppLocked(auth))
+        // Newly recognized Social app filed into Social.
+        assertEquals(SecurityProfile.PRESET_SOCIAL, vault.profileOf(chat)?.id)
+        assertTrue(vault.isAppLocked(chat))
+        // Custom profile and standalone manual lock are completely untouched.
+        assertEquals(customProfile.id, vault.profileOf(customApp)?.id)
+        assertTrue(vault.isAppLocked(customApp))
+        assertEquals(null, vault.profileOf(manualApp))
+        assertTrue(vault.isAppLocked(manualApp))
+        // Re-planning now yields an empty plan and applying it does not bump bulkMutationVersion.
+        val emptyPlan = vault.planProfileResort(installed)
+        assertTrue(emptyPlan.isEmpty)
+        vault.applyProfileResort(emptyPlan)
+        assertEquals(versionBefore + 1, vault.bulkMutationVersion.value)
+    }
+
     private fun seedEarlierProfiles() {
         val profiles = JSONArray().put(SecurityProfile.DEFAULTS[1].copy(packages = setOf(bank)).toJson().apply { remove("enabled") })
         prefs.edit()

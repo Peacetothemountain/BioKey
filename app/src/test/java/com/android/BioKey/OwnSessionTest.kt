@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -44,7 +45,7 @@ class OwnSessionTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
     @Before
-    fun reset() = LockStateTracker.lockAll()
+    fun reset() = LockStateTracker.resetForTests()
 
     private fun advance(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
 
@@ -85,6 +86,35 @@ class OwnSessionTest {
         // Only for that trip: locking everything ends it.
         LockStateTracker.lockAll(reason = "test")
         assertFalse(LockStateTracker.isAppUnlocked(picker, com.android.BioKey.core.data.LockTimeoutMode.IMMEDIATE))
+    }
+
+    @Test
+    fun whatBioKeysSessionStoodDownForItsOwnTripsGoesWithTheSession() {
+        // Self-protection stood down for a page BioKey opened itself: BioKey locking itself ends
+        // that, so whoever comes next is asked before BioKey is stopped or removed.
+        LockStateTracker.onOwnAppUnlocked()
+        LockStateTracker.onOwnAppResumed()
+        LockStateTracker.preAuthorizeSelfProtection()
+        assertTrue(LockStateTracker.isSelfProtectionGranted())
+        LockStateTracker.lockOwnApp()
+        assertFalse(LockStateTracker.isSelfProtectionGranted())
+    }
+
+    @Test
+    fun aChallengeTheOwnerPassedOutlastsBioKeysOwnSession() {
+        // Passed over a guarded page (a lock screen, not BioKey's session): BioKey's own screen
+        // locking meanwhile doesn't take it back.
+        LockStateTracker.onOwnAppUnlocked()
+        LockStateTracker.onOwnAppResumed()
+        LockStateTracker.setSelfProtectionGranted(granted = true, visitedGuardedScreen = true)
+        LockStateTracker.lockOwnApp()
+        assertTrue(LockStateTracker.isSelfProtectionGranted())
+    }
+
+    @Test
+    fun selfProtectionIsNotStoodDownWithoutASession() {
+        LockStateTracker.preAuthorizeSelfProtection()
+        assertFalse(LockStateTracker.isSelfProtectionGranted())
     }
 
     @Test
@@ -242,5 +272,44 @@ class OwnSessionTest {
         assertTrue(IntentNavigationHelper.launchFallbackCascade(context, listOf(Intent("com.example.SETTINGS_PAGE"))))
         assertTrue(LockStateTracker.isExternalNavigationActive())
         assertTrue(LockStateTracker.isSelfProtectionGranted())
+    }
+
+    @Test
+    fun obscuredTouchesOnADialogAreDropped() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        var dialogSawTouch = false
+        val dialog = object : Dialog(activity) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                dialogSawTouch = true
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
+            setContentView(View(activity))
+            show()
+        }
+        val window = dialog.window!!
+        val stopCounting = WindowProtection.countOwnerInteractions(window) { true }
+        LockStateTracker.onOwnAppUnlocked()
+
+        val now = SystemClock.uptimeMillis()
+        val props = arrayOf(MotionEvent.PointerProperties().apply { id = 0 })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply { x = 1f; y = 1f })
+        val obscured = MotionEvent.obtain(
+            now, now, MotionEvent.ACTION_DOWN, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, 0, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+        )
+        assertTrue(WindowProtection.isMotionEventObscured(obscured))
+        assertTrue(window.callback.dispatchTouchEvent(obscured))
+        assertFalse(dialogSawTouch)
+
+        // And once BioKey's own session ends, an unobscured tap on an open dialog is dropped too.
+        LockStateTracker.lockOwnApp(timedOut = true)
+        val plain = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 1f, 1f, 0)
+        assertTrue(window.callback.dispatchTouchEvent(plain))
+        assertFalse(dialogSawTouch)
+
+        stopCounting()
+        dialog.dismiss()
+        shadowOf(Looper.getMainLooper()).idle()
     }
 }

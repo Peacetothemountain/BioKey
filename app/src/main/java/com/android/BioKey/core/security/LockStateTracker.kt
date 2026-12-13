@@ -6,6 +6,7 @@ import com.android.BioKey.BuildConfig
 import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.diagnostics.logDuration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicReference
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import com.android.BioKey.core.bestEffort
 
 /**
  * In-memory lock session state.
@@ -136,6 +138,8 @@ object LockStateTracker {
     private val leftAt = ConcurrentHashMap<String, Long>()
 
     @Volatile private var selfProtectionGrantedAt = 0L
+    /** The grant in force was given by BioKey's own session ([preAuthorizeSelfProtection]), not by a challenge passed. */
+    @Volatile private var selfProtectionFromOwnSession = false
     @Volatile private var selfProtectionVisitedGuardedScreen = false
 
     /**
@@ -162,10 +166,9 @@ object LockStateTracker {
     private val lockAllListeners = CopyOnWriteArraySet<() -> Unit>()
     private val appUnlockListeners = CopyOnWriteArraySet<(String) -> Unit>()
     private val appLockListeners = CopyOnWriteArraySet<(String) -> Unit>()
-    private val appsLockListeners = CopyOnWriteArraySet<(Set<String>) -> Unit>()
     private val lockAbandonedListeners = CopyOnWriteArraySet<(String) -> Unit>()
 
-    /** Notified after every [lockAll] (screen-off, manual lock), e.g. to re-redact notifications. */
+    /** Notified after every [lockAll] (screen-off, manual lock): the engines cover what's still on screen, home lists nothing unlocked. */
     fun addLockAllListener(listener: () -> Unit) { lockAllListeners += listener }
     fun removeLockAllListener(listener: () -> Unit) { lockAllListeners -= listener }
 
@@ -173,17 +176,9 @@ object LockStateTracker {
     fun addAppUnlockListener(listener: (String) -> Unit) { appUnlockListeners += listener }
     fun removeAppUnlockListener(listener: (String) -> Unit) { appUnlockListeners -= listener }
 
-    /** Notified whenever an app's session ends, e.g. to re-mask notifications. */
+    /** Notified whenever an app's session ends: home's list of unlocked apps, the engine's watch of the launcher. */
     fun addAppLockListener(listener: (String) -> Unit) { appLockListeners += listener }
     fun removeAppLockListener(listener: (String) -> Unit) { appLockListeners -= listener }
-
-    /**
-     * Like [addAppLockListener], but told once per batch ([lockPackages]): turning on 40 locks
-     * from a backup is one call, so a listener that rescans everything does it once rather than
-     * 40 times.
-     */
-    fun addAppsLockListener(listener: (Set<String>) -> Unit) { appsLockListeners += listener }
-    fun removeAppsLockListener(listener: (Set<String>) -> Unit) { appsLockListeners -= listener }
 
     /**
      * Notified when a lock screen is left without authenticating ([markLockAbandoned]). The app
@@ -199,7 +194,12 @@ object LockStateTracker {
     private fun now() = SystemClock.elapsedRealtime()
 
     private fun sessionOf(packageName: String): Session? =
-        PasswordManager.aliasesOf(packageName).firstNotNullOfOrNull { sessions[it] }
+        if (packageName !in PasswordManager.ALIASES) sessions[packageName]
+        else sessions[PasswordManager.VIRTUAL_PACKAGE] ?: sessions[PasswordManager.CREDENTIAL_MANAGER]
+
+    private fun stampOf(map: ConcurrentHashMap<String, Long>, packageName: String): Long? =
+        if (packageName !in PasswordManager.ALIASES) map[packageName]
+        else map[PasswordManager.VIRTUAL_PACKAGE] ?: map[PasswordManager.CREDENTIAL_MANAGER]
 
     // ---------------------------------------------------------------------------------------
     // Locked-app sessions
@@ -215,7 +215,7 @@ object LockStateTracker {
     @Volatile
     var timeoutModeOf: ((String) -> LockTimeoutMode)? = null
 
-    /** Re-checks a session when its away time runs out so notifications re-mask on time. */
+    /** Looks at a session as its away time runs out, so it ends then (and its listeners hear), not whenever it's next asked about. */
     private fun scheduleExpiry(packageName: String, delayMs: Long, timeoutMode: LockTimeoutMode) {
         cancelExpiry(packageName)
         val job = timerScope.launch {
@@ -238,7 +238,11 @@ object LockStateTracker {
     }
 
     private fun cancelExpiry(packageName: String) {
-        for (pkg in PasswordManager.aliasesOf(packageName)) expiryJobs.remove(pkg)?.cancel()
+        if (packageName !in PasswordManager.ALIASES) {
+            expiryJobs.remove(packageName)?.cancel()
+            return
+        }
+        for (pkg in PasswordManager.ALIASES) expiryJobs.remove(pkg)?.cancel()
     }
 
     /**
@@ -246,6 +250,12 @@ object LockStateTracker {
      * prompt started: if every session ended since (the phone was locked mid-prompt), the unlock
      * is stale and no session starts. Returns whether one did.
      */
+    /** How the unlock about to be reported was made ("the passphrase"), for the log's one line about it. */
+    private val unlockingWith = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    /** The next [onAppUnlocked] was made with [what] ("the passphrase"): its log line says so. */
+    fun noteUnlockingWith(what: String) = unlockingWith.set(what)
+
     fun onAppUnlocked(packageName: String, generation: Int = this.generation): Boolean {
         if (generation != this.generation) return staleUnlock(packageName)
         cancelExpiry(packageName)
@@ -264,10 +274,11 @@ object LockStateTracker {
             return staleUnlock(packageName)
         }
         Log.i(TAG, "Session started for $packageName")
-        DiagnosticLog.log("Unlocked $packageName")
+        // One line for one event: how it was opened is said with it, where that is worth saying.
+        DiagnosticLog.log("Unlocked $packageName" + (unlockingWith.getAndSet(null)?.let { " with $it" } ?: ""))
         // A lock-all after this one ends something new: it is logged, whatever came just before.
         lastLockAllLogged = null
-        appUnlockListeners.forEach { runCatching { it(packageName) } }
+        appUnlockListeners.forEach { bestEffort { it(packageName) } }
         return true
     }
 
@@ -330,7 +341,7 @@ object LockStateTracker {
     private fun relockLabel(mode: LockTimeoutMode) = when (mode) {
         LockTimeoutMode.IMMEDIATE -> "immediately"
         LockTimeoutMode.ON_SCREEN_OFF -> "when the phone locks"
-        else -> if (mode.durationMillis < 60_000L) "after ${mode.durationMillis / 1000} s" else "after ${mode.durationMillis / 60_000} min"
+        else -> "after ${logDuration(mode.durationMillis)}"
     }
 
     /**
@@ -347,6 +358,8 @@ object LockStateTracker {
         for (pkg in PasswordManager.aliasesOf(packageName)) leftAt[pkg] = away.since
         Log.d(TAG, "$packageName left the screen (hop=$hopTarget)")
         // The diagnostic log names locked apps only: a hop's destination is just "a helper app".
+        // (This line and "Session ended" below are two steps of the engine, each logged: the
+        // traces kept from real phones are replayed against these lines as they are.)
         DiagnosticLog.log("$packageName left the screen" + if (hopTarget != null) " · hop to a helper app" else " · re-lock: ${relockLabel(timeoutMode)}")
         when {
             timeoutMode == LockTimeoutMode.IMMEDIATE && hopTarget == null -> lockPackage(packageName, "left, re-locks immediately")
@@ -373,14 +386,19 @@ object LockStateTracker {
     ) {
         // What the "Lock this app" tile locks.
         FrontApp.onFront(foregroundPackage)
-        if (foregroundPackage != OWN_PACKAGE) {
-            val front = PasswordManager.aliasesOf(foregroundPackage)
-            displacedCovers.keys.removeAll { it !in front }
+        if (foregroundPackage != OWN_PACKAGE && displacedCovers.isNotEmpty()) {
+            if (foregroundPackage !in PasswordManager.ALIASES) {
+                displacedCovers.keys.removeAll { it != foregroundPackage }
+            } else {
+                displacedCovers.keys.removeAll { it !in PasswordManager.ALIASES }
+            }
         }
+        val fgIsAlias = foregroundPackage in PasswordManager.ALIASES
         for ((pkg, session) in sessions) {
             val away = session.away.get() ?: continue
             val hop = away.hopTarget ?: continue
-            if (hop == foregroundPackage || pkg in PasswordManager.aliasesOf(foregroundPackage) || continuesHop(foregroundPackage)) continue
+            val sameApp = if (fgIsAlias) pkg in PasswordManager.ALIASES else pkg == foregroundPackage
+            if (hop == foregroundPackage || sameApp || continuesHop(foregroundPackage)) continue
             // Only the exit it was read from: back on screen meanwhile, the app isn't away at all.
             if (!session.away.compareAndSet(away, Away(away.since, hopTarget = null))) continue
             val mode = timeoutModeOf(pkg)
@@ -404,9 +422,13 @@ object LockStateTracker {
      * the way out: during this window, such a flicker is the exit, not the app coming back.
      */
     fun justLeft(packageName: String): Boolean {
-        val stamp = PasswordManager.aliasesOf(packageName).firstNotNullOfOrNull { leftAt[it] } ?: return false
+        val stamp = stampOf(leftAt, packageName) ?: return false
         if (now() - stamp < JUST_LEFT_MS) return true
-        for (pkg in PasswordManager.aliasesOf(packageName)) leftAt.remove(pkg)
+        if (packageName !in PasswordManager.ALIASES) {
+            leftAt.remove(packageName)
+        } else {
+            for (pkg in PasswordManager.ALIASES) leftAt.remove(pkg)
+        }
         return false
     }
 
@@ -473,7 +495,8 @@ object LockStateTracker {
     /**
      * The first half of [lockPackages]: ends the sessions without telling anyone. The vault does
      * this under its own lock, before anything can see the apps locked, and calls [notifyLocked]
-     * once it has let go of it (the listeners are slow: they rescan notifications).
+     * once it has let go of it (the listeners call into the engine and home, which mustn't run
+     * under the vault's lock).
      */
     fun endSessions(packages: Set<String>, reason: String? = null) {
         for (packageName in packages) {
@@ -493,8 +516,7 @@ object LockStateTracker {
     /** The second half of [lockPackages]: tells the listeners that [packages] are locked again. */
     fun notifyLocked(packages: Set<String>) {
         if (packages.isEmpty()) return
-        for (pkg in packages) appLockListeners.forEach { runCatching { it(pkg) } }
-        appsLockListeners.forEach { runCatching { it(packages) } }
+        for (pkg in packages) appLockListeners.forEach { bestEffort { it(pkg) } }
     }
 
     /**
@@ -519,7 +541,7 @@ object LockStateTracker {
         if (includeOwnApp) lockOwnApp()
         Log.i(TAG, "All sessions wiped")
         if (reason != null) logLockAll(reason)
-        lockAllListeners.forEach { runCatching(it) }
+        lockAllListeners.forEach { bestEffort(it) }
     }
 
     /**
@@ -552,6 +574,7 @@ object LockStateTracker {
      * lock the phone, it's up a moment before the phone counts as locked.
      */
     @Volatile private var trustedKeyguardSeen = false
+    internal val isTrustedKeyguardSeen: Boolean get() = trustedKeyguardSeen
     /** When the keyguard was first seen up in the dark with the phone not locked, or 0 ([trustedKeyguardSeen]). */
     @Volatile private var trustedKeyguardFirstAt = 0L
 
@@ -569,6 +592,10 @@ object LockStateTracker {
     fun onScreenTurnedOff(phoneLocked: Boolean? = null) {
         if (phoneLocked != false) {
             lockAll(reason = "screen off")
+            // Seen locked: the next look at it, as the screen comes back, isn't the phone locking
+            // again (which would end every session a second time, and cover whatever has just
+            // come over the keyguard as if it had been left on screen).
+            if (phoneLocked == true) deviceLocked = true
             return
         }
         if (!awaitingPhoneLock) {
@@ -658,7 +685,7 @@ object LockStateTracker {
     // ---------------------------------------------------------------------------------------
 
     fun isRegularLockPending(packageName: String): Boolean {
-        val stamp = PasswordManager.aliasesOf(packageName).firstNotNullOfOrNull { pendingLocks[it] } ?: return false
+        val stamp = stampOf(pendingLocks, packageName) ?: return false
         if (now() - stamp < PENDING_LOCK_DEBOUNCE_MS) return true
         clearRegularLockPending(packageName)
         return false
@@ -666,14 +693,23 @@ object LockStateTracker {
 
     fun setRegularLockPending(packageName: String) {
         val t = now()
-        for (pkg in PasswordManager.aliasesOf(packageName)) {
+        if (packageName !in PasswordManager.ALIASES) {
+            pendingLocks[packageName] = t
+            abandonedAt.remove(packageName)
+            return
+        }
+        for (pkg in PasswordManager.ALIASES) {
             pendingLocks[pkg] = t
             abandonedAt.remove(pkg)
         }
     }
 
     fun clearRegularLockPending(packageName: String) {
-        for (pkg in PasswordManager.aliasesOf(packageName)) pendingLocks.remove(pkg)
+        if (packageName !in PasswordManager.ALIASES) {
+            pendingLocks.remove(packageName)
+            return
+        }
+        for (pkg in PasswordManager.ALIASES) pendingLocks.remove(pkg)
     }
 
     /** The owner left [packageName]'s lock screen on purpose (Cancel, Back) without unlocking. */
@@ -694,7 +730,7 @@ object LockStateTracker {
             abandonedAt[pkg] = t
             if (displaced) displacedAt[pkg] = t else displacedAt.remove(pkg)
         }
-        lockAbandonedListeners.forEach { runCatching { it(packageName) } }
+        lockAbandonedListeners.forEach { bestEffort { it(packageName) } }
     }
 
     /**
@@ -721,7 +757,7 @@ object LockStateTracker {
 
     /** How much of [packageName]'s abandon cooldown is left, or 0. */
     fun abandonCooldownRemainingMs(packageName: String): Long {
-        val stamp = PasswordManager.aliasesOf(packageName).firstNotNullOfOrNull { abandonedAt[it] } ?: return 0L
+        val stamp = stampOf(abandonedAt, packageName) ?: return 0L
         val left = ABANDONED_LOCK_COOLDOWN_MS - (now() - stamp)
         if (left > 0L) return left
         clearAbandoned(packageName)
@@ -730,7 +766,12 @@ object LockStateTracker {
 
     /** Ends [packageName]'s abandon cooldown early, e.g. when the user taps the app again. */
     fun clearAbandoned(packageName: String) {
-        for (pkg in PasswordManager.aliasesOf(packageName)) {
+        if (packageName !in PasswordManager.ALIASES) {
+            abandonedAt.remove(packageName)
+            displacedAt.remove(packageName)
+            return
+        }
+        for (pkg in PasswordManager.ALIASES) {
             abandonedAt.remove(pkg)
             displacedAt.remove(pkg)
         }
@@ -743,6 +784,20 @@ object LockStateTracker {
     fun setSelfProtectionGranted(granted: Boolean, visitedGuardedScreen: Boolean = granted) {
         selfProtectionGrantedAt = if (granted) now() else 0L
         selfProtectionVisitedGuardedScreen = granted && visitedGuardedScreen
+        selfProtectionFromOwnSession = false
+    }
+
+    /**
+     * Self-protection stood down ahead of a page BioKey itself is opening from inside its own
+     * unlocked session (a settings page, Android's notifications question), so the owner isn't
+     * asked again over it. It lasts only as long as that session: when BioKey locks itself
+     * ([lockOwnApp]) it goes too, or whoever came next could stop or remove BioKey unasked for
+     * what is left of the lease.
+     */
+    fun preAuthorizeSelfProtection() {
+        if (!hasActiveOwnerSession()) return
+        setSelfProtectionGranted(granted = true, visitedGuardedScreen = false)
+        selfProtectionFromOwnSession = true
     }
 
     fun markSelfProtectionVisitedGuardedScreen() {
@@ -766,6 +821,7 @@ object LockStateTracker {
     fun clearSelfProtection() {
         selfProtectionGrantedAt = 0L
         selfProtectionVisitedGuardedScreen = false
+        selfProtectionFromOwnSession = false
     }
 
     // ---------------------------------------------------------------------------------------
@@ -789,6 +845,12 @@ object LockStateTracker {
         return false
     }
 
+    /** How many milliseconds remain before BioKey's own session times out from inactivity, or 0 if locked/expired. */
+    fun ownIdleRemainingMs(): Long {
+        if (ownUnlockedAt == 0L) return 0L
+        return (OWN_APP_IDLE_MS - (now() - ownLastActiveAt)).coerceAtLeast(0L)
+    }
+
     fun onOwnAppInteraction(): Boolean {
         if (!isOwnAppUnlocked()) return false
         ownLastActiveAt = now()
@@ -798,7 +860,9 @@ object LockStateTracker {
     fun onOwnAppResumed() {
         externalNavigationAt = 0L
         ownPickerAt = 0L
+        ownPickers = emptySet()
         ownLockScreenHopAt = 0L
+        ownLockScreenHopFor = null
         clearSelfProtection()
         if (!isOwnAppUnlocked()) return
         ownInForeground = true
@@ -825,7 +889,7 @@ object LockStateTracker {
         val t = now()
         ownLastActiveAt = t
         externalNavigationAt = t
-        if (preAuthorizeSelfProtection) setSelfProtectionGranted(granted = true, visitedGuardedScreen = false)
+        if (preAuthorizeSelfProtection) preAuthorizeSelfProtection()
     }
 
     fun isExternalNavigationActive(): Boolean {
@@ -858,6 +922,7 @@ object LockStateTracker {
         if (started == 0L) return false
         if (now() - started < OWN_PICKER_LEASE_MS && isOwnAppUnlocked()) return true
         ownPickerAt = 0L
+        ownPickers = emptySet()
         endTripAway()
         return false
     }
@@ -952,12 +1017,65 @@ object LockStateTracker {
         ownSessionTimedOut = timedOut
         ownTripRanOut = tripRanOut
         SecurityEngine.INSTANCE.forgetOwnProof()
+        // What BioKey's session stood down for its own trips goes with the session. A challenge
+        // the owner passed over a guarded page ([setSelfProtectionGranted]) is not from here, and stays.
+        if (selfProtectionFromOwnSession) clearSelfProtection()
         ownUnlockedAt = 0L
         ownLastActiveAt = 0L
         ownInForeground = false
         externalNavigationAt = 0L
         ownPickerAt = 0L
+        ownPickers = emptySet()
         ownLockScreenHopAt = 0L
+        ownLockScreenHopFor = null
         ownLocksFlow.update { it + 1 }
+    }
+
+    /**
+     * Everything back as it was when the process started, for a test to start from: [lockAll]
+     * leaves what one test did to the phone's lock state, BioKey's own session and the lock-all
+     * log's dedupe for the next, whose clock starts again at the same time. The listeners and
+     * [timeoutModeOf] are kept: they are wiring, set by the services and the vault as they start,
+     * and a test may reset this after starting them. Tells no one.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun resetForTests() {
+        unlockingWith.set(null)
+        expiryJobs.values.forEach { it.cancel() }
+        expiryJobs.clear()
+        sessions.clear()
+        pendingLocks.clear()
+        abandonedAt.clear()
+        displacedAt.clear()
+        displacedCovers.clear()
+        leftAt.clear()
+        namedAlongside.clear()
+        generation = 0
+        lastLockAllLogged = null
+        selfProtectionGrantedAt = 0L
+        selfProtectionVisitedGuardedScreen = false
+        selfProtectionFromOwnSession = false
+        ownScreenShowing = false
+        ownUnlockedAt = 0L
+        ownLastActiveAt = 0L
+        ownInForeground = false
+        externalNavigationAt = 0L
+        ownPickerAt = 0L
+        ownPickers = emptySet()
+        ownLockScreenHopAt = 0L
+        ownLockScreenHopFor = null
+        ownSessionTimedOut = false
+        ownTripRanOut = false
+        ownLocksFlow.value = 0
+        FrontApp.clear()
+        // The own session's proof goes with it, as when it ends ([lockOwnApp]).
+        SecurityEngine.INSTANCE.forgetOwnProof()
+        awaitingPhoneLock = false
+        trustedKeyguardSeen = false
+        trustedKeyguardFirstAt = 0L
+        screenBackAt = 0L
+        deviceLocked = false
+        screensaverFlow.value = false
+        phoneUnlocks = 0
     }
 }

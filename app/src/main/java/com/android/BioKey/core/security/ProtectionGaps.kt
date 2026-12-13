@@ -16,7 +16,9 @@ import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.edit
 import com.android.BioKey.R
+import com.android.BioKey.core.data.AppText
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.diagnostics.logDuration
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,9 +67,12 @@ object ProtectionGaps {
         /** Notification access taken away while "Hide notification content" was on: no longer recorded (hiding is gone); kept to word old records. */
         SHIELD_ACCESS_REVOKED,
         /**
-         * Protection weakened (paused, an app's lock off, a profile off or deleted, the notification
-         * shield off) from BioKey opened with the screen lock, not a face or
-         * fingerprint, on a phone that has one: maybe someone who knows the PIN. [Gap.detail] says what.
+         * Mostly protection weakened (paused, an app's lock off, a profile off or deleted) from
+         * BioKey opened with the screen lock, not a face or fingerprint, on a phone that has one:
+         * maybe someone who knows the PIN. Also, whatever opened BioKey, a change made during a
+         * hold; and three things that weaken no lock: the reminders stopped, the diagnostic log
+         * opened for sharing, and the screen lock let in because the sensor couldn't be used.
+         * [Gap.detail] says which ([Change]).
          */
         CHANGED_WITH_SCREEN_LOCK,
         /**
@@ -114,12 +119,25 @@ object ProtectionGaps {
         /** No longer recorded (apps always lock when the phone locks now); kept to word old records. */
         RELOCK_AT_PHONE_LOCK(R.string.change_relock_at_phone_lock),
         BIOMETRIC_ONLY_OFF(R.string.change_biometric_only_off),
+        /** "Ask before BioKey is stopped or removed" switched off (builds with self-protection only). */
+        SELF_PROTECTION_OFF(R.string.change_self_protection_off),
         REMINDERS_STOPPED(R.string.change_reminders_stopped),
         LOG_SHARED(R.string.change_log_shared),
         /** Not a change from a session: the sensor couldn't be used, so the screen lock was allowed. */
-        BIOMETRIC_UNAVAILABLE(R.string.change_biometric_unavailable, fromScreenLock = false);
+        BIOMETRIC_UNAVAILABLE(R.string.change_biometric_unavailable, fromScreenLock = false),
+        /** As [BIOMETRIC_UNAVAILABLE], but because faces and fingerprints were switched off for apps in Android's settings: someone did that. */
+        BIOMETRIC_OFF_FOR_APPS(R.string.change_biometric_off_for_apps, fromScreenLock = false),
+        /** Not a change from a session: matches couldn't be proved by the phone's hardware ([UnlockProof]), so Android's word was taken. */
+        UNLOCK_PROOF_OFF(R.string.change_unlock_proof_off, fromScreenLock = false),
+        /**
+         * The owner's passphrase set, replaced or removed ([OwnerPassphrase]): always recorded,
+         * whatever opened BioKey. It is a way in of its own, so a change to it is never silent.
+         */
+        PASSPHRASE_SET(R.string.change_passphrase_set, fromScreenLock = false),
+        PASSPHRASE_CHANGED(R.string.change_passphrase_changed, fromScreenLock = false),
+        PASSPHRASE_REMOVED(R.string.change_passphrase_removed, fromScreenLock = false);
 
-        fun encode(vararg args: String) = (listOf(CODE_MARK + name) + args).joinToString(SEPARATOR)
+        fun encode(vararg args: String) = (listOf(CODE_MARK + name) + args.map { AppText.cleanLabel(it, 80) }).joinToString(SEPARATOR)
 
         /**
          * As [encode], for a change made during a hold ([UnlockAttempts.holding]): within a day of a
@@ -161,15 +179,27 @@ object ProtectionGaps {
         val toElapsed: Long = 0L,
         val boot: Int = -1,
         val net: Boolean = true,
-        /** A force stop whose start can't be told (the phone's clock was set back since): [from] is only "by". */
+        /**
+         * A force stop whose start can't be told (the phone's clock was set back since, or the phone
+         * restarted since: [RESTARTED] in [detail]): [from] is only "by".
+         */
         val unknownStart: Boolean = false
     )
+
+    /** [Gap.detail] of a force stop the phone restarted after: Android forgot when it was. */
+    const val RESTARTED = "restarted"
 
     /** Shorter than this, a stop is an engine restarting or handing over, not a person. */
     private const val MIN_GAP_MS = 10_000L
     /** A process exit this close to BioKey's own update is the update. */
     private const val UPDATE_WINDOW_MS = 120_000L
     private const val MAX_KEPT = 20
+    /**
+     * How many unseen records of the very same thing are kept apart ("Lock switched off: Notes",
+     * three times); a further one moves the latest of them on to now instead of adding another.
+     * One switch flipped over and over then can't fill the list and push older records out.
+     */
+    private const val MAX_SAME_UNSEEN = 5
 
     private const val PREFS = "biokey_protection_gaps"
     private const val KEY_GAPS = "gaps"
@@ -193,6 +223,8 @@ object ProtectionGaps {
     private const val KEY_CLEARED_AT = "cleared_at"
     /** ... and whether that time can't be told (the phone's clock was set back since). */
     private const val KEY_CLEARED_UNKNOWN = "cleared_unknown"
+    /** A process of BioKey's started with it left force-stopped, and no engine has run since ([noteStart]). */
+    private const val KEY_STARTED_STOPPED = "started_stopped"
 
     private fun cleared(p: SharedPreferences) =
         if (p.contains(KEY_CLEARED_AT)) Cleared(p.getLong(KEY_CLEARED_AT, 0L), known = !p.getBoolean(KEY_CLEARED_UNKNOWN, false)) else null
@@ -222,6 +254,10 @@ object ProtectionGaps {
     }
     @VisibleForTesting
     internal var sdk: () -> Int = { Build.VERSION.SDK_INT }
+    @VisibleForTesting
+    internal var sdkFull: () -> Int = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) Build.VERSION.SDK_INT_FULL else 0
+    }
 
     /** The phone's own (user-set) clock, which Android's exit records use. */
     @VisibleForTesting
@@ -279,29 +315,110 @@ object ProtectionGaps {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Whether this process started with BioKey left force-stopped (Android 15+ says so; false
+     * before, or if it can't be read). Android keeps that a package is stopped across a restart of
+     * the phone, though not always its record of the stop itself. Its starts come newest first:
+     * this process's own are looked at, the one that made it and any since (BioKey opened again
+     * is a start of its own, and wouldn't say).
+     */
+    @VisibleForTesting
+    internal var startedAfterForceStop: (Context) -> Boolean = { context ->
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && runCatching {
+            context.getSystemService(ActivityManager::class.java).getHistoricalProcessStartReasons(START_RECORDS)
+                .takeWhile { it.pid == Process.myPid() }.any { it.wasForceStopped() }
+        }.getOrDefault(false)
+    }
+
+    /** How many of BioKey's latest starts are asked for ([startedAfterForceStop]). */
+    private const val START_RECORDS = 8
+
+    /** This process's start has been looked at ([lookAtStart]): once per process. */
+    @Volatile private var startLookedAt = false
+
+    /**
+     * As BioKey's process starts: did it start with BioKey left force-stopped? Kept on disk until
+     * an engine runs ([onEngineUp] records it), which can be in a later process: a force stop
+     * switches the accessibility service off, and BioKey can be closed again before it's back on.
+     */
+    fun noteStart(context: Context) {
+        val p = load(context) ?: return
+        val setUp = SecurityVault.getInstance(context).isSetupCompleted()
+        synchronized(lock) { lookAtStart(context, p, setUp) }
+    }
+
+    /**
+     * [noteStart], once per process, whichever asks first (start-up, or an engine already
+     * running). Not before BioKey is [setUp]: a new install starts stopped too. Under [lock].
+     */
+    private fun lookAtStart(context: Context, p: SharedPreferences, setUp: Boolean) {
+        if (startLookedAt) return
+        startLookedAt = true
+        if (setUp && startedAfterForceStop(context)) p.edit { putBoolean(KEY_STARTED_STOPPED, true) }
+    }
+
     /** Null before the first unlock after a restart: BioKey's storage isn't readable yet. */
     fun load(context: Context): SharedPreferences? {
         prefs?.let { return it }
         if (context.getSystemService(UserManager::class.java)?.isUserUnlocked == false) return null
-        synchronized(lock) {
+        var maxSeq = 0L
+        val loaded = synchronized(lock) {
             prefs?.let { return it }
             val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val kept = runCatching { parse(p.getString(KEY_GAPS, null)) }.getOrDefault(emptyList())
+            maxSeq = kept.maxOfOrNull { it.seq } ?: 0L
             prefs = p
             _cleared.value = cleared(p)
             // What's seen and past its time goes from the disk too, not only from what's shown.
             val fresh = kept.fresh(context)
             if (fresh != kept) save(p, fresh) else _gaps.value = kept
-            return p
+            p
+        }
+        // The count is saved in the background: killed before it was, the next record would take a
+        // number already used (and could count as seen). Never behind a record on the disk.
+        if (maxSeq > 0L) UnlockAttempts.ensureSeqAtLeast(context, maxSeq)
+        return loaded
+    }
+
+    /** The hooks above as they are outside tests ([restoreHooksForTests]): taken as BioKey starts, so they are said once. */
+    private val realHooks: () -> Unit = run {
+        val clock = clock
+        val elapsed = elapsed
+        val bootCount = bootCount
+        val sdk = sdk
+        val sdkFull = sdkFull
+        val wallNow = wallNow
+        val updatedAt = updatedAt
+        val storageFromBefore = storageFromBefore
+        val exits = exits
+        val startedAfterForceStop = startedAfterForceStop
+        return@run {
+            this.clock = clock
+            this.elapsed = elapsed
+            this.bootCount = bootCount
+            this.sdk = sdk
+            this.sdkFull = sdkFull
+            this.wallNow = wallNow
+            this.updatedAt = updatedAt
+            this.storageFromBefore = storageFromBefore
+            this.exits = exits
+            this.startedAfterForceStop = startedAfterForceStop
+            cachedBoot = null
         }
     }
 
+    /** Puts back every hook a test replaced, so none outlives it into the next test class in the JVM. */
+    @VisibleForTesting
+    internal fun restoreHooksForTests() = realHooks()
+
+    /** Forgets what was loaded, as a restart of BioKey does (on whatever clocks a test has set). */
     @VisibleForTesting
     internal fun resetForTests() {
         synchronized(lock) {
             prefs = null
             _gaps.value = emptyList()
             _cleared.value = null
+            startLookedAt = false
         }
         recordedOnce.clear()
     }
@@ -309,7 +426,8 @@ object ProtectionGaps {
     /**
      * Seen ones past their time go, aged on clocks a changed date doesn't move ([UnlockAttempts.Ageing]);
      * unseen ones stay. Over the limit, seen ones go first: piling up new records can't push out
-     * one the owner hasn't seen.
+     * one the owner hasn't seen. Nor one that can't be cleared (a face or fingerprint change, a
+     * reset: [Kind.holds]): seen, it stays its full time whatever is recorded after it.
      */
     private fun List<Gap>.fresh(context: Context): List<Gap> {
         val seen = UnlockAttempts.seenSeq(context)
@@ -320,8 +438,9 @@ object ProtectionGaps {
         // An unseen face or fingerprint change is never pushed out: a flood of other records mustn't
         // be a way to end its hold.
         val (biometric, others) = unseen.partition { it.kind.holds }
-        val unseenKept = biometric + others.take((UnlockAttempts.MAX_UNSEEN - biometric.size).coerceAtLeast(0))
-        return (unseenKept + kept.filter { it.seq <= seen }.take((MAX_KEPT - unseenKept.size).coerceAtLeast(0)))
+        val unseenKept = biometric + with(UnlockAttempts) { others.endsOf((MAX_UNSEEN - biometric.size).coerceAtLeast(0)) }
+        val (seenHeld, seenOthers) = kept.filter { it.seq <= seen }.partition { it.kind.holds }
+        return (unseenKept + seenHeld + seenOthers.take((MAX_KEPT - unseenKept.size).coerceAtLeast(0)))
             .sortedByDescending { it.seq }
     }
 
@@ -330,15 +449,29 @@ object ProtectionGaps {
         val p = load(context) ?: return null
         if (!SecurityVault.getInstance(context).isSetupCompleted()) return null
         val now = clock()
-        val seq = UnlockAttempts.nextSeq(context)
+        var seq = UnlockAttempts.nextSeq(context)
         synchronized(lock) {
-            save(p, (listOf(Gap(now, now, kind, seq, detail).stamped(context)) + _gaps.value).fresh(context))
+            val list = _gaps.value
+            // The same thing again and again, unseen ([MAX_SAME_UNSEEN]): the latest moves on to now.
+            val seen = UnlockAttempts.seenSeq(context)
+            val same = if (kind.holds) emptyList() else list.filter { it.seq > seen && it.kind == kind && it.detail == detail && it.from == it.to }
+            val latest = same.maxByOrNull { it.seq }
+            if (latest != null && same.size >= MAX_SAME_UNSEEN) {
+                seq = latest.seq
+                save(p, list.map { if (it === latest) it.copy(from = now, to = now).stamped(context) else it }.fresh(context), commit = kind.holds)
+            } else {
+                save(p, (listOf(Gap(now, now, kind, seq, detail).stamped(context)) + list).fresh(context), commit = kind.holds)
+            }
         }
         // A change made during a hold is recorded under the screen-lock kind whatever opened
         // BioKey (nothing proves the owner then): the log says which it was.
         val what = when {
             kind == Kind.CHANGED_WITH_SCREEN_LOCK && Change.duringReset(detail) -> "changed within a day of BioKey being reset"
             kind == Kind.CHANGED_WITH_SCREEN_LOCK && Change.duringHold(detail) -> "changed within a day of a face or fingerprint change"
+            // Recorded under this kind without being a change from a screen-lock visit (the sensor
+            // unusable, a match unproved, the passphrase set): said as what it is.
+            kind == Kind.CHANGED_WITH_SCREEN_LOCK && Change.decode(detail)?.first?.fromScreenLock == false ->
+                Change.decode(detail)!!.first.name.lowercase().replace('_', ' ')
             else -> kind.name.lowercase().replace('_', ' ')
         }
         DiagnosticLog.log("Security activity: $what")
@@ -353,7 +486,8 @@ object ProtectionGaps {
         synchronized(lock) {
             val list = _gaps.value
             if (list.none { it.seq == seq }) return
-            save(p, list.map { if (it.seq == seq) it.copy(to = now).stamped(context) else it })
+            // Never before it began (the clock can step back as it moves onto the network's time).
+            save(p, list.map { if (it.seq == seq) it.copy(to = maxOf(it.from, now)).stamped(context) else it })
         }
     }
 
@@ -385,6 +519,11 @@ object ProtectionGaps {
             // can't make a new one look old.
             val seenExits = p.getStringSet(KEY_EXITS_SEEN, null)
             val exits = exits(context)
+            // Android 17 QPR3 (37.2) and Android 18+ report deterministic memory-limiter and
+            // system-anomaly exits: record unseen ones in the diagnostic log for troubleshooting.
+            if (seenExits != null && sdk() >= Build.VERSION_CODES.BAKLAVA && sdkFull() >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2) {
+                logNotableExits(exits, seenExits)
+            }
             val update = updatedAt(context)
             // Only a real update excuses a stop near it: the time it happened changed since an engine
             // last ran. (A date set to the last update's, then a force stop, isn't one.)
@@ -418,18 +557,32 @@ object ProtectionGaps {
                     found += Gap(forceStop, now, Kind.FORCE_STOPPED, unknownStart = clockChanged || (clockMoved && converted >= now - MIN_GAP_MS))
                 switchedOffFrom != null -> found += Gap(switchedOffFrom, now, Kind.SWITCHED_OFF)
             }
+            // Force-stopped, then the phone restarted: Android can lose the stop's record with the
+            // restart (it keeps the newest exits in memory a while), but BioKey starts up still
+            // marked stopped ([noteStart]). When it stopped can't be told, only that it was until
+            // now. Once (the note goes below), and not for a stop already accounted for: an exit
+            // just read (however short), the engine's own report, or a clearing of the storage
+            // (which stops it too).
+            lookAtStart(context, p, setUp)
+            if (p.getBoolean(KEY_STARTED_STOPPED, false) && forceStopAt == null && stoppedAt == 0L && cleared(p) == null) {
+                found += Gap(now, now, Kind.FORCE_STOPPED, detail = RESTARTED, unknownStart = true)
+            }
             // Its storage was cleared ([checkStorageCleared]): nothing locked from then until set up again.
             cleared(p)?.takeIf { setUp }?.let { found += Gap(it.after.coerceAtMost(now), now, Kind.DATA_CLEARED, unknownStart = !it.known) }
             if (setUp && found.isNotEmpty()) {
                 recorded = true
-                save(p, (found.map { it.copy(seq = UnlockAttempts.nextSeq(context)).stamped(context) } + _gaps.value).fresh(context))
+                save(
+                    p,
+                    (found.map { it.copy(seq = UnlockAttempts.nextSeq(context)).stamped(context) } + _gaps.value).fresh(context),
+                    commit = found.any { it.kind.holds }
+                )
                 found.forEach {
-                    val length = if (it.unknownStart) "a time that can't be told" else "${(it.to - it.from) / 1000} s"
-                    DiagnosticLog.log("App locking was off for $length (${it.kind.name.lowercase().replace('_', ' ')})")
+                    val length = if (it.unknownStart) "a time that can't be told" else logDuration(it.to - it.from)
+                    DiagnosticLog.log("Protection was off for $length (${it.kind.name.lowercase().replace('_', ' ')})")
                 }
             }
             p.edit {
-                remove(KEY_STOPPED_AT).remove(KEY_STOPPED_ELAPSED).remove(KEY_STOPPED_BOOT)
+                remove(KEY_STOPPED_AT).remove(KEY_STOPPED_ELAPSED).remove(KEY_STOPPED_BOOT).remove(KEY_STARTED_STOPPED)
                 putLong(KEY_CLOCK_OFFSET, now - wallNow())
                 putLong(KEY_LAST_UPDATE, update)
                 // Added to, not replaced: Android lists only the newest exits, and after a restart it
@@ -447,6 +600,19 @@ object ProtectionGaps {
         }
         // Told the next time the phone is unlocked, with any failed unlocks.
         if (recorded) UnlockAttempts.onActivity(context)
+    }
+
+    @SuppressLint("InlinedApi")
+    private fun logNotableExits(exits: List<Pair<Long, Int>>, seenExits: Set<String>) {
+        for ((at, why) in exits) {
+            if (at.toString() in seenExits) continue
+            when (why) {
+                ApplicationExitInfo.REASON_MEMORY_LIMITER ->
+                    DiagnosticLog.log("BioKey's process was stopped by Android's memory limiter")
+                ApplicationExitInfo.REASON_ANOMALY ->
+                    DiagnosticLog.log("BioKey's process was stopped due to a system anomaly")
+            }
+        }
     }
 
     /**
@@ -519,6 +685,8 @@ object ProtectionGaps {
      * then: locked apps weren't locked until it did.
      */
     fun onSetUp(context: Context) {
+        // Set up in this process: it started stopped as a new install (or after a clearing) does.
+        startLookedAt = true
         val app = context.applicationContext
         recorder.execute {
             if (ProtectionEngine.isProtecting(app)) onEngineUp(app)
@@ -560,13 +728,25 @@ object ProtectionGaps {
     /** Where screen-lock changes are recorded: in order, off the main thread. */
     @VisibleForTesting
     internal var recorder: java.util.concurrent.ExecutorService =
-        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-records").apply { isDaemon = true } }
+        com.android.BioKey.core.BioKeyExecutors.singleLane("biokey-records")
 
     private val recordedOnce = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
 
     /** [change], recorded at most once per run of BioKey's process (a state, not each prompt it affects). */
     fun recordOncePerProcess(context: Context, change: Change) {
-        if (recordedOnce.add(change.name)) recordEvent(context, Kind.CHANGED_WITH_SCREEN_LOCK, change.encode())
+        if (!recordedOnce.add(change.name)) return
+        // Not marked as said unless it was: a record refused (setup not finished) is tried again.
+        if (recordEvent(context, Kind.CHANGED_WITH_SCREEN_LOCK, change.encode()) == null) recordedOnce.remove(change.name)
+    }
+
+    /**
+     * The states [changes] record are over (the face or fingerprint can be used again): the next
+     * time one comes about it is recorded again, not passed over because it happened once before
+     * in a process that can run for weeks.
+     */
+    fun passed(vararg changes: Change) {
+        if (recordedOnce.isEmpty()) return
+        for (change in changes) recordedOnce.remove(change.name)
     }
 
     /**
@@ -618,12 +798,18 @@ object ProtectionGaps {
 
     fun restore(context: Context, gaps: List<Gap>) {
         val p = load(context) ?: return
-        synchronized(lock) { save(p, (_gaps.value + gaps).distinctBy { it.seq }.fresh(context)) }
+        synchronized(lock) { save(p, (_gaps.value + gaps).distinctBy { it.seq }.fresh(context), commit = gaps.any { it.kind.holds }) }
     }
 
-    private fun save(p: SharedPreferences, list: List<Gap>) {
+    /**
+     * Persists [list]. Only passes `commit = true` when a new crash-critical hold record
+     * ([Kind.holds]) is being written (which happens off the main thread); once a hold is durable
+     * on disk, SharedPreferences' atomic `.bak` rename keeps it safe across subsequent async
+     * `apply()` writes without blocking UI threads on `fsync` for 7+ days.
+     */
+    private fun save(p: SharedPreferences, list: List<Gap>, commit: Boolean = false) {
         _gaps.value = list
-        p.edit {
+        p.edit(commit = commit) {
             putString(KEY_GAPS, JSONArray().apply {
                 list.forEach {
                     put(

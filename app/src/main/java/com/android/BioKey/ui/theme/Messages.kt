@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
@@ -42,14 +43,16 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.ui.platform.AccessibilityManager
+import androidx.compose.ui.platform.LocalAccessibilityManager
 
 /**
  * BioKey's short messages ("Chase unlocked · Undo", "Protection paused"), in place of Android
@@ -67,42 +70,94 @@ object BioKeyMessages {
         val icon: ImageVector?,
         override val actionLabel: String?,
         val onAction: (() -> Unit)?,
-        override val duration: SnackbarDuration,
+        /** Runs once, on the main thread, when the message is gone for good: timed out, acted on, replaced, or put away with BioKey. */
+        val onGone: (() -> Unit)? = null,
+        /** How long it has been on screen so far, across hosts: handed on, it shows only what's left of its time. */
+        var shownMs: Long = 0L,
         /** When it was raised, on the uptime clock. */
         val postedAt: Long = SystemClock.uptimeMillis()
     ) : SnackbarVisuals {
         override val withDismissAction = false
+        /** Timed here ([showOnce]), not by Material's Short or Long: an Undo gets [UNDO_MS], not 10 seconds. */
+        override val duration = SnackbarDuration.Indefinite
+
+        /** Its whole time on screen, before any longer time the user's accessibility settings ask for. */
+        val totalMs get() = if (actionLabel != null) UNDO_MS else SHORT_MS
 
         fun isStale(now: Long) = now - postedAt > MAX_WAIT_MS
 
-        /** The same message, raised again now. */
-        fun again() = Message(message, icon, actionLabel, onAction, duration)
+        /** The same message, raised again now, with the time it has already been shown. */
+        fun again() = Message(message, icon, actionLabel, onAction, onGone, shownMs)
+
+        private var goneCalled = false
+        fun gone() {
+            if (goneCalled) return
+            goneCalled = true
+            onGone?.invoke()
+        }
     }
 
     /** How long a message may wait for a host to show it. */
     internal const val MAX_WAIT_MS = 5_000L
+    /**
+     * How long a message with an action (Undo) stays: the owner's choice, a second and a half.
+     * Longer where they've asked Android for more time to act ([MessageHost] reads it).
+     */
+    internal const val UNDO_MS = 1_500L
+    /** How long a message without one stays (Material's short time). */
+    internal const val SHORT_MS = 4_000L
+    /** Handed on to another host near the end of its time, it still stays long enough to be read. */
+    internal const val LEAST_LEFT_MS = 500L
 
-    private val channel = Channel<Message>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    internal val pending = channel.receiveAsFlow()
+    /**
+     * The latest unshown message waiting for the active top host to claim ([claim]). Using a
+     * [MutableStateFlow] instead of a [kotlinx.coroutines.channels.Channel] prevents a cancelling
+     * host from stealing and dropping a handed-over message while its collector unwinds.
+     */
+    internal val pending = MutableStateFlow<Message?>(null)
 
     /** Hosts on screen, the one showing messages last: the screen's own, then any dialog's or sheet's over it. */
     internal val hosts = MutableStateFlow<List<Any>>(emptyList())
 
-    /** Shows [message]; with [actionLabel], [onAction] runs if the user taps it. Safe from any thread. */
-    fun show(message: String, icon: ImageVector? = null, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
-        val duration = if (actionLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
-        channel.trySend(Message(message, icon, actionLabel, onAction, duration))
+    /**
+     * Shows [message]; with [actionLabel], [onAction] runs if the user taps it. [onGone] runs (on
+     * the main thread) once the message is gone for good. Safe from any thread. [onAction] stays
+     * last, so `show(…, actionLabel = …) { undo }` keeps meaning the action.
+     */
+    fun show(
+        message: String,
+        icon: ImageVector? = null,
+        actionLabel: String? = null,
+        onGone: (() -> Unit)? = null,
+        onAction: (() -> Unit)? = null
+    ) {
+        val next = Message(message, icon, actionLabel, onAction, onGone)
+        val replaced = pending.getAndUpdate { next }
+        if (replaced != null) {
+            val _ = Handler(Looper.getMainLooper()).post { replaced.gone() }
+        }
     }
 
-    private val main by lazy { Handler(Looper.getMainLooper()) }
+    /** Atomically claims [message] only if [token] is currently the top host. */
+    internal fun claim(message: Message, token: Any): Boolean =
+        hosts.value.lastOrNull() === token && pending.compareAndSet(message, null)
 
     /**
      * Raises [message] again if [carriesOn] still holds once the host giving it up is done with
-     * it. Checked then, not now: until its cancellation completes, that host is still in the stack
-     * and still listening, and would take the message back.
+     * it. Checked then, not now: Compose forgets [LaunchedEffect] before [DisposableEffect], so
+     * until `onDispose` finishes removing the old host from [hosts], it is still on top.
      */
     internal fun resend(message: Message, carriesOn: () -> Boolean) {
-        main.post { if (carriesOn()) channel.trySend(message.again()) }
+        val _ = Handler(Looper.getMainLooper()).post {
+            if (carriesOn() && pending.compareAndSet(null, message.again())) return@post
+            message.gone()
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun resetForTests() {
+        pending.value = null
+        hosts.value = emptyList()
     }
 }
 
@@ -120,6 +175,7 @@ internal fun MessageHost(modifier: Modifier, isScreen: Boolean) {
     val token = remember { Any() }
     val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val accessibility = LocalAccessibilityManager.current
     DisposableEffect(token) {
         // The screen's own host stays under any dialog's, whichever was composed first.
         BioKeyMessages.hosts.update { if (isScreen) listOf(token) + it else it + token }
@@ -138,28 +194,52 @@ internal fun MessageHost(modifier: Modifier, isScreen: Boolean) {
         // off, say) is gone when it comes back, behind its lock, rather than offering its action there.
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             BioKeyMessages.hosts.map { it.lastOrNull() === token }.distinctUntilChanged().collectLatest { onTop ->
-                if (onTop) BioKeyMessages.pending.collectLatest { message -> showOnce(state, message, handOver) }
+                if (onTop) {
+                    BioKeyMessages.pending.filterNotNull().collectLatest { message ->
+                        if (BioKeyMessages.claim(message, token)) {
+                            showOnce(state, message, handOver, accessibility)
+                        }
+                    }
+                }
             }
         }
     }
     // A fresh bar area after each stop: the bar it dismissed would otherwise fade out over the
     // lock screen in the first frames back, still showing its text.
     var stops by remember { mutableIntStateOf(0) }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { stops++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        if (state.currentSnackbarData != null) stops++
+    }
     key(stops) { SnackbarHost(state, modifier) { data -> MessageBar(data) } }
 }
 
-private suspend fun showOnce(state: SnackbarHostState, message: BioKeyMessages.Message, handOver: () -> Boolean) {
-    if (message.isStale(SystemClock.uptimeMillis())) return
+private suspend fun showOnce(
+    state: SnackbarHostState,
+    message: BioKeyMessages.Message,
+    handOver: () -> Boolean,
+    accessibility: AccessibilityManager?
+) {
+    if (message.isStale(SystemClock.uptimeMillis())) return message.gone()
+    // Its own time (or what's left of it, handed on from another host), or longer if the user's
+    // accessibility settings ask for more time to read or act.
+    val total = accessibility?.calculateRecommendedTimeoutMillis(
+        message.totalMs, containsIcons = message.icon != null, containsText = true, containsControls = message.actionLabel != null
+    ) ?: message.totalMs
+    val left = (total - message.shownMs).coerceAtLeast(BioKeyMessages.LEAST_LEFT_MS)
+    val start = SystemClock.uptimeMillis()
     try {
-        if (state.showSnackbar(message) == SnackbarResult.ActionPerformed) message.onAction?.invoke()
+        val result = withTimeoutOrNull(left) { state.showSnackbar(message) }
+        if (result == SnackbarResult.ActionPerformed) message.onAction?.invoke()
+        message.gone()
     } catch (e: CancellationException) {
+        message.shownMs += SystemClock.uptimeMillis() - start
         BioKeyMessages.resend(message, carriesOn = handOver)
         throw e
     }
 }
 
 /** One message. [SnackbarHost] makes it a live region (and a pane), so it is read out once as it comes up. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun MessageBar(data: SnackbarData) {
     val visuals = data.visuals
@@ -197,9 +277,10 @@ internal fun MessageBar(data: SnackbarData) {
                 Spacer(Modifier.width(8.dp))
                 TextButton(
                     onClick = data::performAction,
+                    shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.inversePrimary)
                 ) {
-                    Text(label, style = MaterialTheme.typography.labelLarge)
+                    Text(label, style = MaterialTheme.typography.labelLargeEmphasized)
                 }
             }
         }

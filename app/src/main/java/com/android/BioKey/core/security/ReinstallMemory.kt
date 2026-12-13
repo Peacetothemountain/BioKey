@@ -4,13 +4,14 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.edit
+import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
+import com.android.BioKey.core.bestEffort
 
 /**
  * A locked app uninstalled with its data and installed again is locked again. Uninstalling drops
@@ -52,10 +53,31 @@ object ReinstallMemory {
         OFFER
     }
 
-    private class Remembered(val pkg: String, val signers: Set<String>, val profileId: String?, val at: Long)
+    /**
+     * [at]: when it was uninstalled, on [now]. To age it on a clock nobody can set, also the clock
+     * since boot then ([elapsed]) and which boot ([boot], -1 if unknown), and whether [at] was
+     * taken on the network's time ([net]).
+     */
+    private class Remembered(
+        val pkg: String,
+        val signers: Set<String>,
+        val profileId: String?,
+        val at: Long,
+        val elapsed: Long = 0L,
+        val boot: Int = -1,
+        val net: Boolean = true
+    )
 
     @VisibleForTesting
-    internal var now: () -> Long = System::currentTimeMillis
+    internal var now: () -> Long = TrustedClock::now
+
+    /** Whether [now] rests on the network's time, which changing the phone's date doesn't move. */
+    @VisibleForTesting
+    internal var onNetworkTime: () -> Boolean = TrustedClock::onNetworkTime
+
+    /** The clock since boot, and which boot this is: [UnlockAttempts]' own, so tests move them together. */
+    private fun elapsed(): Long = UnlockAttempts.elapsed()
+    private fun boot(context: Context): Int = runCatching { UnlockAttempts.bootCount(context) }.getOrDefault(-1)
 
     /** An installed app's certificates' SHA-256s (current and past, as Android vouches for them); null if it can't be read. */
     @VisibleForTesting
@@ -65,16 +87,20 @@ object ReinstallMemory {
      * Where certificates are read as apps are locked: off the caller's thread (the main one, from a
      * switch).
      */
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "biokey-reinstall").apply { isDaemon = true } }
+    private val worker: ExecutorService = BioKeyExecutors.housekeeping
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /** Registered with the vault (BioKeyApplication): apps locked, at load or newly, have their certificates noted. */
+    /**
+     * Registered with the vault (BioKeyApplication): apps with their lock switch on, at load or
+     * newly, have their certificates noted (in a profile that's off too, so a reinstall goes back to it).
+     */
     object VaultListener : SecurityVault.Listener {
-        override fun onLocked(context: Context, packages: Collection<String>) {
+        override fun onSelected(context: Context, packages: Collection<String>) {
             val app = context.applicationContext
             val list = packages.toList()
-            worker.execute { runCatching { note(app, list) } }
+            worker.execute { bestEffort { note(app, list) } }
         }
     }
 
@@ -126,8 +152,8 @@ object ReinstallMemory {
         signers.keys.retainAll(selected)
         writeSignerMap(app, signers)
         if (pkg !in selected) return
-        val kept = fresh(readRemembered(app)).filterNot { it.pkg == pkg }
-        val entry = Remembered(pkg, noted.orEmpty(), vault.profileOf(pkg)?.id, now())
+        val kept = fresh(app, readRemembered(app)).filterNot { it.pkg == pkg }
+        val entry = Remembered(pkg, noted.orEmpty(), vault.profileOf(pkg)?.id, now(), elapsed(), boot(app), onNetworkTime())
         writeRemembered(app, (kept + entry).takeLast(MAX_REMEMBERED))
         DiagnosticLog.log("Remembering $pkg for 30 days: a locked app uninstalled with its data")
     }
@@ -142,26 +168,49 @@ object ReinstallMemory {
     fun onInstalled(context: Context, pkg: String): Outcome {
         val app = context.applicationContext
         val all = readRemembered(app)
-        val kept = fresh(all)
+        val kept = fresh(app, all)
         val entry = kept.lastOrNull { it.pkg == pkg }
         if (entry == null) {
             if (kept.size != all.size) writeRemembered(app, kept)
             return Outcome.NOTHING
         }
-        // Remembered once only, whatever comes of it.
-        writeRemembered(app, kept.filterNot { it.pkg == pkg })
         val vault = SecurityVault.getInstance(app)
         // Locked meanwhile (a backup restored, say): what's there stays.
-        if (!vault.isSetupCompleted() || pkg in vault.selectedAppsFlow.value) return Outcome.NOTHING
+        if (!vault.isSetupCompleted() || pkg in vault.selectedAppsFlow.value) {
+            writeRemembered(app, kept.filterNot { it.pkg == pkg })
+            return Outcome.NOTHING
+        }
         val current = signersOf(app, pkg).orEmpty()
-        if (entry.signers.isEmpty() || current.none { it in entry.signers }) {
+        if (entry.signers.isEmpty()) {
+            writeRemembered(app, kept.filterNot { it.pkg == pkg })
             DiagnosticLog.log("$pkg was locked before it was uninstalled; reinstalled with another signature, so it's offered, not locked")
             return Outcome.OFFER
         }
+        if (current.none { it in entry.signers }) {
+            // Keep the remembered signature: an impostor APK signed by someone else must not clear
+            // the record before the real developer's build comes back.
+            if (kept.size != all.size) writeRemembered(app, kept)
+            DiagnosticLog.log("$pkg was locked before it was uninstalled; reinstalled with another signature, so it's offered, not locked")
+            return Outcome.OFFER
+        }
+        writeRemembered(app, kept.filterNot { it.pkg == pkg })
         val profile = entry.profileId?.takeIf { id -> vault.profilesFlow.value.any { it.id == id } }
         if (profile != null) vault.moveAppToProfile(pkg, profile) else vault.setAppLock(pkg, true)
         DiagnosticLog.log("Locked $pkg again: reinstalled with the same signature within 30 days of being uninstalled")
         return Outcome.LOCKED_AGAIN
+    }
+
+    /**
+     * Drops what was remembered longer ago than [KEEP_MS]. Asked as BioKey starts and at each
+     * unlock of the phone: otherwise an entry stays on the phone until the next app is installed
+     * or uninstalled, which can be long after its 30 days.
+     */
+    @Synchronized
+    fun prune(context: Context) {
+        val app = context.applicationContext
+        val all = readRemembered(app)
+        val kept = fresh(app, all)
+        if (kept.size != all.size) writeRemembered(app, kept)
     }
 
     /** A backup was restored: it says what's locked now, apps uninstalled before it included. */
@@ -172,21 +221,39 @@ object ReinstallMemory {
 
     /** The remembered packages, for tests. */
     @VisibleForTesting
-    internal fun rememberedPackages(context: Context): List<String> = fresh(readRemembered(context)).map { it.pkg }
+    internal fun rememberedPackages(context: Context): List<String> = fresh(context, readRemembered(context)).map { it.pkg }
+
+    @VisibleForTesting
+    internal fun awaitNotesForTests() {
+        worker.submit {}.get()
+    }
 
     @VisibleForTesting
     internal fun resetForTests(context: Context) {
         // A note an earlier test queued mustn't land in this one's storage.
         worker.submit {}.get()
         prefs(context).edit(commit = true) { clear() }
-        now = System::currentTimeMillis
+        now = TrustedClock::now
+        onNetworkTime = TrustedClock::onNetworkTime
         signersOf = ::readSigners
     }
 
-    /** Within [KEEP_MS]; one dated ahead (the clock set back since) is kept until it's old by the new clock too. */
-    private fun fresh(list: List<Remembered>): List<Remembered> {
+    /**
+     * Those not yet [KEEP_MS] old, on a clock nobody can set: the clock since boot for one noted
+     * in this boot, else the network's time when both it and now were taken on that. One noted on
+     * the phone's own clock before a restart isn't aged at all (it is still pushed out by
+     * [MAX_REMEMBERED]): the phone's date set ahead mustn't be enough to make BioKey forget an
+     * app it should lock again. The same rule as security
+     * activity's ([UnlockAttempts.Ageing]).
+     */
+    private fun fresh(context: Context, list: List<Remembered>): List<Remembered> {
+        val boot = boot(context)
+        val since = elapsed()
         val t = now()
-        return list.filter { t - it.at < KEEP_MS }
+        val trusted = onNetworkTime()
+        return list.filterNot { r ->
+            (r.boot != -1 && r.boot == boot && since - r.elapsed >= KEEP_MS) || (r.net && trusted && t - r.at >= KEEP_MS)
+        }
     }
 
     private fun readSigners(context: Context, pkg: String): Set<String>? = runCatching {
@@ -194,8 +261,18 @@ object ReinstallMemory {
         val signing = info.signingInfo ?: return@runCatching null
         val certs = signing.apkContentsSigners.orEmpty().toList() + signing.signingCertificateHistory.orEmpty().toList()
         val sha = MessageDigest.getInstance("SHA-256")
-        certs.mapTo(HashSet()) { cert -> sha.digest(cert.toByteArray()).joinToString("") { "%02x".format(it) } }
+        certs.mapTo(HashSet()) { cert -> toHexLower(sha.digest(cert.toByteArray())) }
     }.getOrNull()
+
+    private fun toHexLower(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
 
     private fun readSignerMap(context: Context): MutableMap<String, Set<String>> = runCatching {
         val json = JSONObject(prefs(context).getString(KEY_SIGNERS, null) ?: return@runCatching HashMap())
@@ -211,13 +288,17 @@ object ReinstallMemory {
         val array = JSONArray(prefs(context).getString(KEY_REMEMBERED, null) ?: return@runCatching emptyList())
         List(array.length()) { i ->
             val o = array.getJSONObject(i)
-            Remembered(o.getString("p"), o.optJSONArray("c")?.strings().orEmpty(), o.optString("f").ifEmpty { null }, o.getLong("t"))
+            // Entries from before these were kept ("e", "b", "n") are aged on the network's time alone.
+            Remembered(
+                o.getString("p"), o.optJSONArray("c")?.strings().orEmpty(), o.optString("f").ifEmpty { null }, o.getLong("t"),
+                elapsed = o.optLong("e", 0L), boot = o.optInt("b", -1), net = o.optBoolean("n", true)
+            )
         }
     }.getOrDefault(emptyList())
 
     private fun writeRemembered(context: Context, list: List<Remembered>) {
         val array = JSONArray().apply {
-            for (r in list) put(JSONObject().put("p", r.pkg).put("c", JSONArray(r.signers.sorted())).put("f", r.profileId ?: "").put("t", r.at))
+            for (r in list) put(JSONObject().put("p", r.pkg).put("c", JSONArray(r.signers.sorted())).put("f", r.profileId ?: "").put("t", r.at).put("e", r.elapsed).put("b", r.boot).put("n", r.net))
         }
         prefs(context).edit { putString(KEY_REMEMBERED, array.toString()) }
     }

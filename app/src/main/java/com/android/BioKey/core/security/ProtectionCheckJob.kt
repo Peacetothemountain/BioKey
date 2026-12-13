@@ -6,6 +6,10 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.util.Log
+import com.android.BioKey.core.BioKeyExecutors
+import com.android.BioKey.core.bestEffort
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Every 15 minutes or so (Android's shortest period), brings an alert back if it was swiped away:
@@ -20,13 +24,14 @@ import android.content.Context
 class ProtectionCheckJob : JobService() {
 
     companion object {
+        private const val TAG = "ProtectionCheckJob"
         private const val JOB_ID = 4201
         private const val PERIOD_MS = 15 * 60_000L
 
         fun schedule(context: Context) {
             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
             if (scheduler.getPendingJob(JOB_ID) != null) return
-            runCatching {
+            bestEffort {
                 scheduler.schedule(
                     JobInfo.Builder(JOB_ID, ComponentName(context, ProtectionCheckJob::class.java))
                         .setPeriodic(PERIOD_MS)
@@ -41,23 +46,35 @@ class ProtectionCheckJob : JobService() {
         }
     }
 
+    private val active = AtomicBoolean(false)
+
     override fun onStartJob(params: JobParameters?): Boolean {
+        active.set(true)
+        val app = applicationContext
         // Off the main thread: at a cold start this reads BioKey's storage.
-        Thread {
+        BioKeyExecutors.housekeeping.execute {
             try {
+                if (!active.get()) return@execute
                 when {
                     // Storage cleared and not set up again: said until it is, engine or not.
-                    ProtectionGaps.awaitingSetupAfterClear(this) ->
-                        ProtectionAlerts.remindIfStorageCleared(this)
-                    ProtectionEngine.isProtecting(this) -> cancel(this)
-                    else -> ProtectionAlerts.remindIfOff(this)
+                    ProtectionGaps.awaitingSetupAfterClear(app) ->
+                        ProtectionAlerts.remindIfStorageCleared(app)
+                    ProtectionEngine.isProtecting(app) -> cancel(app)
+                    else -> ProtectionAlerts.remindIfOff(app)
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Protection check failed: ${e.javaClass.simpleName}")
             } finally {
-                jobFinished(params, false)
+                if (active.compareAndSet(true, false)) {
+                    jobFinished(params, false)
+                }
             }
-        }.start()
+        }
         return true
     }
 
-    override fun onStopJob(params: JobParameters?): Boolean = true
+    override fun onStopJob(params: JobParameters?): Boolean {
+        active.set(false)
+        return true
+    }
 }

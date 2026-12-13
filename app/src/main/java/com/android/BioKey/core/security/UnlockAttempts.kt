@@ -17,6 +17,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.edit
 import com.android.BioKey.R
 import com.android.BioKey.core.FeatureLinks
+import com.android.BioKey.core.data.AppText
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,7 +59,7 @@ import org.json.JSONObject
  */
 object UnlockAttempts {
 
-    enum class Ending { NONE, BIOMETRIC, SCREEN_LOCK }
+    enum class Ending { NONE, BIOMETRIC, SCREEN_LOCK, PASSPHRASE }
 
     data class Attempt(
         val packageName: String,
@@ -82,7 +83,7 @@ object UnlockAttempts {
         val unanswered get() = ending == Ending.NONE
 
         /** Worth telling: misses nobody's face or fingerprint followed. */
-        val notifiable get() = ending != Ending.BIOMETRIC && (failures > 0 || lockedOut)
+        val notifiable get() = ending != Ending.BIOMETRIC && ending != Ending.PASSPHRASE && (failures > 0 || lockedOut)
     }
 
     /** Never notified sooner after a miss than this: the owner may still be retrying. */
@@ -178,6 +179,9 @@ object UnlockAttempts {
             _chosen.value = p.getBoolean(KEY_CHOSEN, false)
             _seen.value = p.getLong(KEY_SEEN_SEQ, 0L)
             val kept = runCatching { parse(p.getString(KEY_ATTEMPTS, null)) }.getOrDefault(emptyList())
+            // The count is saved in the background: never behind a record on the disk (see ensureSeqAtLeast).
+            val maxStoredSeq = kept.maxOfOrNull { it.seq } ?: 0L
+            if (maxStoredSeq > p.getLong(KEY_SEQ, 0L)) p.edit { putLong(KEY_SEQ, maxStoredSeq) }
             prefs = p
             // What's seen and past its time goes from the disk too, not only from what's shown.
             val fresh = kept.fresh(p, bootCount(context))
@@ -188,6 +192,26 @@ object UnlockAttempts {
         return prefs
     }
 
+    /** The hooks above as they are outside tests ([restoreHooksForTests]): taken as BioKey starts, so they are said once. */
+    private val realHooks: () -> Unit = run {
+        val clock = clock
+        val elapsed = elapsed
+        val bootCount = bootCount
+        val hasStrongBiometric = hasStrongBiometric
+        return@run {
+            this.clock = clock
+            this.elapsed = elapsed
+            this.bootCount = bootCount
+            this.hasStrongBiometric = hasStrongBiometric
+            cachedBoot = null
+        }
+    }
+
+    /** Puts back every hook a test replaced, so none outlives it into the next test class in the JVM. */
+    @VisibleForTesting
+    internal fun restoreHooksForTests() = realHooks()
+
+    /** Forgets what was loaded, as a restart of BioKey does (on whatever clocks a test has set). */
     @VisibleForTesting
     internal fun resetForTests() {
         synchronized(lock) { prefs = null }
@@ -204,6 +228,15 @@ object UnlockAttempts {
         }
     }
 
+    /** [ProtectionGaps]' records share this count: as it loads, the count is brought up to its newest. */
+    internal fun ensureSeqAtLeast(context: Context, minSeq: Long) {
+        if (minSeq <= 0L) return
+        val p = load(context) ?: return
+        synchronized(lock) {
+            if (minSeq > p.getLong(KEY_SEQ, 0L)) p.edit { putLong(KEY_SEQ, minSeq) }
+        }
+    }
+
     internal fun seenSeq(context: Context): Long = load(context)?.getLong(KEY_SEEN_SEQ, 0L) ?: 0L
 
     /**
@@ -215,9 +248,17 @@ object UnlockAttempts {
         val age = Ageing(boot)
         val kept = filterNot { it.seq <= seen && age.past(it.lastAt, it.net, it.lastElapsed, it.boot) }.sortedByDescending { it.seq }
         val unseen = kept.filter { it.seq > seen }
-        return (unseen.take(MAX_UNSEEN) + kept.filter { it.seq <= seen }.take((MAX_KEPT - unseen.size).coerceAtLeast(0)))
+        return (unseen.endsOf(MAX_UNSEEN) + kept.filter { it.seq <= seen }.take((MAX_KEPT - unseen.size).coerceAtLeast(0)))
             .sortedByDescending { it.seq }
     }
+
+    /**
+     * At most [max] of a list: over that, the first half and the last, so the ones dropped are
+     * from the middle. For unseen records, newest first: piling up new ones can't push out the
+     * oldest, which are what happened first, nor hide the latest.
+     */
+    internal fun <T> List<T>.endsOf(max: Int): List<T> =
+        if (size <= max) this else take(max - max / 2) + takeLast(max / 2)
 
     /** BioKey's security-activity channel is switched off in Android's settings: nothing counts as told. */
     private fun ownChannelMuted(context: Context): Boolean =
@@ -226,17 +267,16 @@ object UnlockAttempts {
     /** Which of BioKey's alert channels is muted, if one is: its settings page is what to open. */
     fun mutedChannel(context: Context): String? {
         val nm = context.getSystemService(NotificationManager::class.java)
-        return listOf(CHANNEL_ID, ProtectionAlerts.CHANNEL_ID).firstOrNull { nm.getNotificationChannel(it)?.importance == NotificationManager.IMPORTANCE_NONE }
+        if (nm.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return CHANNEL_ID
+        if (nm.getNotificationChannel(ProtectionAlerts.CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return ProtectionAlerts.CHANNEL_ID
+        return null
     }
 
     /**
      * BioKey's notifications are allowed, but its security-activity or protection-alert channel is
      * switched off in Android's settings: home says so. (All of them off is home's "Alerts are off" row.)
      */
-    fun channelMuted(context: Context): Boolean {
-        val nm = context.getSystemService(NotificationManager::class.java)
-        return listOf(CHANNEL_ID, ProtectionAlerts.CHANNEL_ID).any { nm.getNotificationChannel(it)?.importance == NotificationManager.IMPORTANCE_NONE }
-    }
+    fun channelMuted(context: Context): Boolean = mutedChannel(context) != null
 
     /** Drops what's seen and past its time; BioKey's home screen calls this as it shows them. */
     fun prune(context: Context) {
@@ -247,10 +287,19 @@ object UnlockAttempts {
     /**
      * A face or fingerprint didn't match on [packageName]'s prompt. [promptRecord] is the record
      * this prompt added its last miss to, if any; returns the one it added this one to.
+     * [passphrase]: it was a wrong passphrase on its lock screen instead ([OwnerPassphrase]), kept
+     * and told the same way.
      */
-    fun onBiometricFailed(context: Context, packageName: String, label: String, promptRecord: Long? = null): Long? {
+    fun onBiometricFailed(
+        context: Context,
+        packageName: String,
+        label: String,
+        promptRecord: Long? = null,
+        passphrase: Boolean = false
+    ): Long? {
         val p = load(context) ?: return null
         if (!_enabled.value) return null
+        val safeLabel = AppText.cleanLabel(label).ifEmpty { packageName }
         val now = clock()
         val since = elapsed()
         val net = TrustedClock.onNetworkTime()
@@ -267,12 +316,12 @@ object UnlockAttempts {
             val updated = if (same != null) {
                 list.map { if (it === same) it.copy(lastAt = now, failures = it.failures + 1, lastElapsed = since, boot = boot, net = net) else it }
             } else {
-                listOf(Attempt(packageName, label, now, now, failures = 1, seq = nextSeqLocked(p), lastElapsed = since, boot = boot, net = net)) + list
+                listOf(Attempt(packageName, safeLabel, now, now, failures = 1, seq = nextSeqLocked(p), lastElapsed = since, boot = boot, net = net)) + list
             }
             id = (same ?: updated.first()).seq
             save(p, updated.fresh(p, bootCount(context)))
         }
-        DiagnosticLog.log("A face or fingerprint didn't match on $packageName")
+        DiagnosticLog.log(if (passphrase) "A wrong passphrase on $packageName" else "A face or fingerprint didn't match on $packageName")
         scheduleNotification(context.applicationContext, OWNER_RETRY_MS)
         return id
     }
@@ -283,6 +332,7 @@ object UnlockAttempts {
     fun onLockedOut(context: Context, packageName: String, label: String, promptRecord: Long?) {
         val p = load(context) ?: return
         if (!_enabled.value) return
+        val safeLabel = AppText.cleanLabel(label).ifEmpty { packageName }
         val now = clock()
         val since = elapsed()
         val net = TrustedClock.onNetworkTime()
@@ -291,7 +341,7 @@ object UnlockAttempts {
             val list = _attempts.value
             val same = list.firstOrNull { it.seq == promptRecord && it.unanswered }
             val updated = if (same != null) list.map { if (it === same) it.copy(lastAt = now, lockedOut = true, lastElapsed = since, boot = boot, net = net) else it }
-            else listOf(Attempt(packageName, label, now, now, failures = 0, lockedOut = true, seq = nextSeqLocked(p), lastElapsed = since, boot = boot, net = net)) + list
+            else listOf(Attempt(packageName, safeLabel, now, now, failures = 0, lockedOut = true, seq = nextSeqLocked(p), lastElapsed = since, boot = boot, net = net)) + list
             save(p, updated.fresh(p, bootCount(context)))
         }
         DiagnosticLog.log("Face and fingerprint locked out on $packageName")
@@ -301,10 +351,20 @@ object UnlockAttempts {
     /**
      * [packageName] was unlocked, with a face or fingerprint ([biometric]) or the screen lock.
      * [ownMisses]: the misses this very prompt saw, per record ([onBiometricFailed]'s ids).
+     * [passphrase]: with the owner's own passphrase ([OwnerPassphrase]), which says it was the
+     * owner as a face or fingerprint does, and the screen lock doesn't.
      */
-    fun onUnlocked(context: Context, packageName: String, label: String, biometric: Boolean, ownMisses: Map<Long, Int> = emptyMap()) {
+    fun onUnlocked(
+        context: Context,
+        packageName: String,
+        label: String,
+        biometric: Boolean,
+        ownMisses: Map<Long, Int> = emptyMap(),
+        passphrase: Boolean = false
+    ) {
         val p = load(context) ?: return
         if (!_enabled.value) return
+        val safeLabel = AppText.cleanLabel(label).ifEmpty { packageName }
         val names = PasswordManager.aliasesOf(packageName)
         val now = clock()
         val since = elapsed()
@@ -312,11 +372,16 @@ object UnlockAttempts {
         val boot = bootCount(context)
         synchronized(lock) {
             val list = _attempts.value
-            val ending = if (biometric) Ending.BIOMETRIC else Ending.SCREEN_LOCK
+            val proved = biometric || passphrase
+            val ending = when {
+                passphrase -> Ending.PASSPHRASE
+                biometric -> Ending.BIOMETRIC
+                else -> Ending.SCREEN_LOCK
+            }
             fun recent(a: Attempt) = a.packageName in names && a.unanswered && a.boot == boot && since - a.lastElapsed in 0..OWNER_RETRY_MS
             val updated = list.mapNotNull { a ->
                 // The misses this prompt saw were the owner's, when their face or finger then matched.
-                val own = if (biometric) ownMisses[a.seq] ?: 0 else 0
+                val own = if (proved) ownMisses[a.seq] ?: 0 else 0
                 val left = a.copy(failures = (a.failures - own).coerceAtLeast(0))
                 when {
                     !recent(a) && own == 0 -> a
@@ -325,8 +390,8 @@ object UnlockAttempts {
                     else -> left.copy(ending = ending, lastAt = now, lastElapsed = since, boot = boot, net = net)
                 }
             }.toMutableList()
-            if (!biometric && list.none(::recent) && _screenLockUnlocks.value && hasStrongBiometric(context)) {
-                updated.add(0, Attempt(packageName, label, now, now, failures = 0, ending = Ending.SCREEN_LOCK, seq = nextSeqLocked(p), lastElapsed = since, boot = boot, net = net))
+            if (!proved && list.none(::recent) && _screenLockUnlocks.value && hasStrongBiometric(context)) {
+                updated.add(0, Attempt(packageName, safeLabel, now, now, failures = 0, ending = Ending.SCREEN_LOCK, seq = nextSeqLocked(p), lastElapsed = since, boot = boot, net = net))
                 DiagnosticLog.log("$packageName opened with the screen lock")
             }
             if (updated != list) save(p, updated.fresh(p, bootCount(context)))
@@ -340,6 +405,11 @@ object UnlockAttempts {
      */
     fun onUserPresent(context: Context) {
         val p = load(context) ?: return
+        ProtectionGaps.load(context)
+        val seen = p.getLong(KEY_SEEN_SEQ, 0L)
+        val hasUnseen = (_enabled.value && _attempts.value.any { it.notifiable && it.seq > seen }) ||
+            ProtectionGaps.gaps.value.any { it.seq > seen }
+        if (!hasUnseen) return
         p.edit { putLong(KEY_PRESENT_SEQ, p.getLong(KEY_SEQ, 0L)).putBoolean(KEY_REPOST, true) }
         scheduleNotification(context.applicationContext, 0L)
     }
@@ -350,6 +420,8 @@ object UnlockAttempts {
     /** The owner opened Review in BioKey: everything up to now has been seen. */
     fun markSeen(context: Context, upTo: Long = Long.MAX_VALUE) {
         val p = load(context) ?: return
+        // Load ProtectionGaps BEFORE acquiring [lock] so lock order is always ProtectionGaps -> UnlockAttempts.
+        ProtectionGaps.load(context)
         synchronized(lock) {
             // Up to the newest record actually there (and shown), not a number handed out a moment
             // ago to one another thread hasn't stored yet.
@@ -551,13 +623,16 @@ object UnlockAttempts {
         val attempts = notifiable.filter { !(it.seq > notified && retrying(it)) && it.seq <= presentSeq }
         val gaps = ProtectionGaps.gaps.value.filter { it.seq > seen && it.seq <= presentSeq }
         val fresh = attempts.any { it.seq > notified } || gaps.any { it.seq > notified }
-        val manager = NotificationManagerCompat.from(app)
-        val showing = runCatching { app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == NOTIFICATION_ID } }
-            .getOrDefault(false)
         if (repost) p.edit { putBoolean(KEY_REPOST, false) }
-        // Something new; or, at an unlock, the unreviewed one again if it was swiped away.
-        if (!fresh && !(repost && !showing && (attempts.isNotEmpty() || gaps.isNotEmpty()))) return
         if (attempts.isEmpty() && gaps.isEmpty()) return
+        // Only query NotificationManager.activeNotifications when reposting an already-notified alert.
+        if (!fresh) {
+            if (!repost) return
+            val showing = runCatching { app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == NOTIFICATION_ID } }
+                .getOrDefault(false)
+            if (showing) return
+        }
+        val manager = NotificationManagerCompat.from(app)
         if (!manager.areNotificationsEnabled() || ownChannelMuted(app)) return
         ensureChannel(app)
         val res = app.resources
@@ -571,7 +646,7 @@ object UnlockAttempts {
             attempts.isEmpty() && offs.size == gaps.size -> res.getString(R.string.gaps_title)
             else -> res.getString(R.string.activity_title)
         }
-        val text = res.getString(notificationText(attempts, gaps, offs))
+        val text = res.getString(notificationText(attempts, gaps, offs, passphrase = runCatching { SecurityEngine.passphraseStandsIn(app) }.getOrDefault(false)))
         val open = PendingIntent.getActivity(
             app,
             NOTIFICATION_ID,
@@ -604,8 +679,15 @@ object UnlockAttempts {
 
     /** What the alert says: the most serious unreviewed record, or what they all are. */
     @VisibleForTesting
-    internal fun notificationText(attempts: List<Attempt>, gaps: List<ProtectionGaps.Gap>, offs: List<ProtectionGaps.Gap>): Int =
+    internal fun notificationText(
+        attempts: List<Attempt>,
+        gaps: List<ProtectionGaps.Gap>,
+        offs: List<ProtectionGaps.Gap>,
+        /** The owner's passphrase is asked for on locked apps, so a miss may have been a wrong one. */
+        passphrase: Boolean = false
+    ): Int =
         when {
+            attempts.any { it.unanswered } && passphrase -> R.string.attempts_notification_text_passphrase
             attempts.any { it.unanswered } -> R.string.attempts_notification_text
             attempts.isNotEmpty() -> R.string.attempts_screen_lock_notification_text
             offs.isNotEmpty() -> R.string.gaps_notification_text
@@ -613,11 +695,19 @@ object UnlockAttempts {
                 R.string.biometrics_changed_notification_text
             gaps.any { it.kind == ProtectionGaps.Kind.SHIELD_ACCESS_REVOKED } -> R.string.shield_access_notification_text
             // Only records that aren't a change of protection: said as what they are.
-            gaps.all { ProtectionGaps.Change.decode(it.detail)?.first == ProtectionGaps.Change.LOG_SHARED } -> R.string.log_shared_notification_text
-            gaps.all { ProtectionGaps.Change.decode(it.detail)?.first?.fromScreenLock == false } -> R.string.biometric_unavailable_notification_text
+            // One made within a day of a face or fingerprint change or a reset is recorded whatever
+            // opened BioKey, so the alert for it doesn't say it was the screen lock.
+            gaps.all { ProtectionGaps.Change.decode(it.detail)?.first == ProtectionGaps.Change.LOG_SHARED } ->
+                if (gaps.any { ProtectionGaps.Change.duringHold(it.detail) }) R.string.log_shared_notification_text_held else R.string.log_shared_notification_text
+            gaps.all { ProtectionGaps.Change.decode(it.detail)?.first == ProtectionGaps.Change.UNLOCK_PROOF_OFF } -> R.string.unlock_proof_off_notification_text
+            // Switched off for apps is somebody's doing: it is said first, whatever else there is of this kind.
+            gaps.any { ProtectionGaps.Change.decode(it.detail)?.first == ProtectionGaps.Change.BIOMETRIC_OFF_FOR_APPS } &&
+                gaps.all { ProtectionGaps.Change.decode(it.detail)?.first?.fromScreenLock == false } -> R.string.biometric_off_for_apps_notification_text
+            gaps.all { ProtectionGaps.Change.decode(it.detail)?.first == ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE } -> R.string.biometric_unavailable_notification_text
             // A mix of those two: neither a change of protection.
             gaps.all { ProtectionGaps.Change.decode(it.detail)?.first.let { c -> c == ProtectionGaps.Change.LOG_SHARED || c?.fromScreenLock == false } } ->
                 R.string.activity_recorded_notification_text
+            gaps.any { ProtectionGaps.Change.duringHold(it.detail) } -> R.string.changes_notification_text_held
             else -> R.string.changes_notification_text
         }
 
@@ -629,6 +719,7 @@ object UnlockAttempts {
             attempt.ending == Ending.SCREEN_LOCK && attempt.failures == 0 && !attempt.lockedOut -> res.getString(R.string.attempts_screen_lock_only)
             attempt.ending == Ending.SCREEN_LOCK -> res.getString(R.string.attempts_opened_with_screen_lock, tries)
             attempt.ending == Ending.BIOMETRIC -> res.getString(R.string.attempts_opened_with_biometric, tries)
+            attempt.ending == Ending.PASSPHRASE -> res.getString(R.string.attempts_opened_with_passphrase, tries)
             attempt.lockedOut && attempt.failures > 0 -> res.getString(R.string.attempts_locked_out_after, tries)
             attempt.lockedOut -> res.getString(R.string.attempts_locked_out)
             else -> res.getString(R.string.attempts_missed, tries)

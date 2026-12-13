@@ -18,7 +18,6 @@ out/
 
 # Gradle files
 .gradle/
-.gradle-worker2/
 build/
 
 # Signed builds from Android Studio's Generate Signed App Bundle / APK

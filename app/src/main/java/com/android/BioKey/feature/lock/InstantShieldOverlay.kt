@@ -20,6 +20,7 @@ import com.android.BioKey.core.diagnostics.LatencyMarks
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.ui.security.WindowProtection
+import com.android.BioKey.core.bestEffort
 
 /**
  * Full-screen cover drawn the instant a locked app reaches the screen, before
@@ -65,7 +66,6 @@ class InstantShieldOverlay(
         private const val FAST_VERIFY_MS = 60L
         private const val TIMEOUT_MS = 700L
         private const val MAX_ATTEMPTS = 4
-        /** What a held cover ([holdWhile]) says while its lock screen has nothing else to say. */
 
         @SuppressLint("StaticFieldLeak")
         @Volatile
@@ -77,6 +77,24 @@ class InstantShieldOverlay(
 
         /** The generation of the cover put up last (see [dismiss]). */
         fun currentGeneration(): Long = coversShown
+
+        /**
+         * A cover that must stay up over BioKey's lock screen is showing as an application overlay
+         * (compatibility mode's): held ([holdWhile]), or about to be once it's asked to go.
+         * A window that hides other apps' overlays hides BioKey's own with them (through Android
+         * 15; 16 leaves an app its own, where that fix is switched on), so a lock screen under
+         * such a cover hides none meanwhile ([LockScreenActivity]). Main thread.
+         */
+        val staysOverLockScreen: Boolean
+            get() {
+                val current = activeInstance ?: return false
+                if (!current.isAppOverlay || !current.isShowing) return false
+                return current.isHeld || current.targetPackage?.let { current.holdWhile?.invoke(it) } == true
+            }
+
+        /** Told, on the main thread, whenever a cover goes up, is held or goes: [staysOverLockScreen] may have changed. */
+        @Volatile
+        var onCoverChanged: (() -> Unit)? = null
 
         /**
          * Hides the cover if it is for [targetPackage] (any, when null) and no newer than
@@ -114,6 +132,8 @@ class InstantShieldOverlay(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = service.getSystemService(WindowManager::class.java)
+    /** An application overlay (compatibility mode's), which Android hides with other apps' ([staysOverLockScreen]). */
+    private val isAppOverlay = windowType == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
     private val cover = LockCoverView(service).apply { visibility = View.GONE }
 
     var isShowing = false
@@ -136,7 +156,7 @@ class InstantShieldOverlay(
     private val fastVerifyRunnable = Runnable {
         val pkg = targetPackage ?: return@Runnable
         if (isShowing && (!LockScreenActivity.isLockScreenResumed || LockScreenActivity.activeLockedTarget != pkg)) {
-            onTimeout(pkg, 0)
+            val _ = onTimeout(pkg, 0)
         }
     }
 
@@ -183,7 +203,7 @@ class InstantShieldOverlay(
     }
 
     init {
-        if (takeFocus && Build.VERSION.SDK_INT >= 33) cancelOnBack()
+        if (takeFocus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) cancelOnBack()
         mainHandler.post(::attach)
     }
 
@@ -199,7 +219,7 @@ class InstantShieldOverlay(
     }
 
     private fun applyInsets() {
-        runCatching {
+        bestEffort {
             val bars = windowManager.currentWindowMetrics.windowInsets
                 .getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             cover.applySystemBarInsets(bars.left, bars.top, bars.right, bars.bottom)
@@ -228,7 +248,7 @@ class InstantShieldOverlay(
         }
         cover.refreshPalette()
         applyInsets()
-        if (windowAdded) runCatching { windowManager.updateViewLayout(cover, layoutParams) }
+        if (windowAdded) bestEffort { windowManager.updateViewLayout(cover, layoutParams) }
     }
 
     /** True while covering for a launch that was predicted from a tap but hasn't appeared yet. */
@@ -273,7 +293,7 @@ class InstantShieldOverlay(
                 cover.onUnlock = { tapped(onTapped) }
                 if (takeFocus) {
                     setFocusable(true)
-                    runCatching { windowManager.updateViewLayout(cover, layoutParams) }
+                    bestEffort { windowManager.updateViewLayout(cover, layoutParams) }
                 }
                 startVerification()
             }
@@ -348,6 +368,7 @@ class InstantShieldOverlay(
         isShowing = true
         LatencyMarks.markOnNextDraw(cover, "cover", targetPackage)
         activeInstance = this
+        onCoverChanged?.invoke()
         return true
     }
 
@@ -398,13 +419,16 @@ class InstantShieldOverlay(
             cover.bind(cached.label, cached.icon, isBioKey = false, accent = cached.accent, dark = cached.dark)
             return
         }
-        // Nothing is asked of the package manager before the first frame: the name, when it isn't
-        // known yet, comes with the icon a moment later.
-        val label = AppInfoCache.cachedLabel(target)
-        cover.bind(label.orEmpty(), null, isBioKey = false)
+        // Nothing is asked of the package manager before the first frame: keep hot metadata
+        // (accent + light/dark scheme) even after memory trimming, and fill the bitmap once loaded.
+        val meta = AppInfoCache.cachedMeta(target)
+        val label = meta?.label ?: AppInfoCache.cachedLabel(target)
+        val initialDark = meta?.dark
+        cover.bind(label.orEmpty(), null, isBioKey = false, accent = meta?.accent, dark = initialDark)
         AppInfoCache.load(service, target) { loaded ->
             if (isShowing && targetPackage == target) {
                 if (label == null) cover.setLabel(loaded.label)
+                if (loaded.dark != initialDark) cover.setScheme(loaded.dark)
                 cover.setIcon(loaded.icon, loaded.accent)
             }
         }
@@ -442,6 +466,7 @@ class InstantShieldOverlay(
         val prompting = SecurityEngine.INSTANCE.isAuthenticatingFor(target)
         if (prompting) cover.setStatus(null, permanentLockout = false) else showHeldStatus()
         cover.setActionsVisible(!prompting)
+        onCoverChanged?.invoke()
     }
 
     /** A held cover says what the last prompt left on its lock screen, or else the "still on screen" text. */
@@ -477,6 +502,7 @@ class InstantShieldOverlay(
         } catch (e: Exception) {
             Log.w(TAG, "Shield hide failed: ${e.message}")
         }
+        onCoverChanged?.invoke()
     }
 
     fun destroy() {
@@ -487,7 +513,7 @@ class InstantShieldOverlay(
         isDestroyed = true
         hide(force = true)
         if (windowAdded) {
-            runCatching { windowManager.removeViewImmediate(cover) }
+            bestEffort { windowManager.removeViewImmediate(cover) }
             windowAdded = false
         }
     }

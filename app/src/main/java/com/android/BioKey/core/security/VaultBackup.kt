@@ -9,6 +9,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import org.json.JSONObject
+import com.android.BioKey.core.bestEffort
 
 /**
  * BioKey's backup file: the vault's settings ([SecurityVault.exportState]) sealed with a
@@ -24,6 +25,8 @@ import org.json.JSONObject
 object VaultBackup {
 
     const val MIN_PASSWORD_LENGTH = 8
+    const val MAX_PASSWORD_LENGTH = 256
+    const val MAX_BACKUP_BYTES = 1 shl 20
     const val FILE_EXTENSION = "biokey"
 
     private val MAGIC = "BIOKEYBK".toByteArray(Charsets.US_ASCII)
@@ -31,7 +34,7 @@ object VaultBackup {
     private const val V1_ITERATIONS = 310_000
     private const val ITERATIONS = 600_000
     /** A file asking for fewer or more rounds than this was not made by BioKey. */
-    private val ACCEPTED_ITERATIONS = 100_000..10_000_000
+    private val ACCEPTED_ITERATIONS = 100_000..1_200_000
     private const val SALT_BYTES = 16
     private const val NONCE_BYTES = 12
     private const val TAG_BITS = 128
@@ -41,21 +44,32 @@ object VaultBackup {
     class WrongPasswordException : Exception("Wrong password, or the file was changed")
 
     fun seal(state: JSONObject, password: CharArray): ByteArray {
+        require(password.size in MIN_PASSWORD_LENGTH..MAX_PASSWORD_LENGTH) { "Password length out of bounds" }
         val random = SecureRandom()
         val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
         val nonce = ByteArray(NONCE_BYTES).also(random::nextBytes)
         val header = ByteBuffer.allocate(MAGIC.size + 1 + 4).put(MAGIC).put(VERSION.toByte()).putInt(ITERATIONS).array()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.ENCRYPT_MODE, key(password, salt, ITERATIONS), GCMParameterSpec(TAG_BITS, nonce))
-            updateAAD(header)
+        val aesKey = key(password, salt, ITERATIONS)
+        val plain = state.toString().toByteArray(Charsets.UTF_8)
+        val sealed = try {
+            Cipher.getInstance("AES/GCM/NoPadding").run {
+                init(Cipher.ENCRYPT_MODE, aesKey, GCMParameterSpec(TAG_BITS, nonce))
+                updateAAD(header)
+                doFinal(plain)
+            }
+        } finally {
+            plain.fill(0)
+            bestEffort { aesKey.destroy() }
         }
-        val sealed = cipher.doFinal(state.toString().toByteArray(Charsets.UTF_8))
         return ByteBuffer.allocate(header.size + SALT_BYTES + NONCE_BYTES + sealed.size)
             .put(header).put(salt).put(nonce).put(sealed).array()
     }
 
     fun open(file: ByteArray, password: CharArray): JSONObject {
-        if (file.size <= MAGIC.size || !file.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) throw NotABackupException()
+        if (file.size <= MAGIC.size || file.size > MAX_BACKUP_BYTES || !file.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) {
+            throw NotABackupException()
+        }
+        if (password.size > MAX_PASSWORD_LENGTH) throw WrongPasswordException()
         val version = file[MAGIC.size].toInt() and 0xFF
         val headerSize: Int
         val iterations: Int
@@ -78,20 +92,25 @@ object VaultBackup {
         var at = headerSize
         val salt = file.copyOfRange(at, at + SALT_BYTES).also { at += SALT_BYTES }
         val nonce = file.copyOfRange(at, at + NONCE_BYTES).also { at += NONCE_BYTES }
+        val aesKey = key(password, salt, iterations)
         val plain = try {
             Cipher.getInstance("AES/GCM/NoPadding").run {
-                init(Cipher.DECRYPT_MODE, key(password, salt, iterations), GCMParameterSpec(TAG_BITS, nonce))
+                init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(TAG_BITS, nonce))
                 updateAAD(header)
                 doFinal(file, at, file.size - at)
             }
         } catch (_: GeneralSecurityException) {
             // A wrong key and a changed file fail the same authentication check.
             throw WrongPasswordException()
+        } finally {
+            bestEffort { aesKey.destroy() }
         }
         return try {
             JSONObject(String(plain, Charsets.UTF_8))
         } catch (_: Exception) {
             throw NotABackupException()
+        } finally {
+            plain.fill(0)
         }
     }
 
@@ -105,7 +124,7 @@ object VaultBackup {
                 return SecretKeySpec(bytes, "AES") // keeps its own copy
             } finally {
                 bytes.fill(0)
-                runCatching { secret.destroy() }
+                bestEffort { secret.destroy() }
             }
         } finally {
             spec.clearPassword()

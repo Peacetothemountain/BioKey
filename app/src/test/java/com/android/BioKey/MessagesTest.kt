@@ -6,12 +6,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -20,7 +21,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.android.BioKey.ui.theme.BioKeyMessageHost
 import com.android.BioKey.ui.theme.BioKeyMessages
 import com.android.BioKey.ui.theme.MessageHost
+import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,6 +42,12 @@ class MessagesTest {
 
     @get:Rule
     val rule = createComposeRule()
+
+    @Before
+    @After
+    fun resetMessages() {
+        BioKeyMessages.resetForTests()
+    }
 
     /** BioKey's screen, started and stopped by the test. */
     private val screen = object : LifecycleOwner {
@@ -114,5 +124,66 @@ class MessagesTest {
             BioKeyMessages.show("Removed Chase from Banking", actionLabel = "Undo") {}
         }
         rule.onNode(shownOn("screen", "Removed Chase from Banking")).assertExists()
+    }
+
+    @Test
+    fun anUndoLastsASecondAndAHalfThenSaysItIsGone() {
+        screen.registry.currentState = Lifecycle.State.RESUMED
+        rule.mainClock.autoAdvance = false
+        var gone = 0
+        hosts()
+        BioKeyMessages.show("Lock removed from Chase", actionLabel = "Undo", onAction = {}, onGone = { gone++ })
+        rule.mainClock.advanceTimeBy(1_200)
+        rule.onNodeWithText("Lock removed from Chase").assertExists()
+        assertEquals(0, gone)
+        rule.mainClock.advanceTimeBy(500)
+        Snapshot.sendApplyNotifications()
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.onNodeWithText("Lock removed from Chase").assertDoesNotExist()
+        assertEquals(1, gone)
+    }
+
+    @Test
+    fun handedToAnotherHostItKeepsOnlyWhatIsLeftOfItsTime() {
+        screen.registry.currentState = Lifecycle.State.RESUMED
+        rule.mainClock.autoAdvance = false
+        var sheetOpen by mutableStateOf(true)
+        var gone = 0
+        hosts { sheetOpen }
+        BioKeyMessages.show("Removed Chase from Banking", actionLabel = "Undo", onAction = {}, onGone = { gone++ })
+        rule.mainClock.advanceTimeBy(500)
+        // The time shown is measured on Android's clock, which the test clock doesn't move.
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(500))
+        rule.onNode(shownOn("sheet", "Removed Chase from Banking")).assertExists()
+        rule.runOnIdle { sheetOpen = false }
+        // Flush Compose snapshots explicitly: with autoAdvance = false, a prior Robolectric test
+        // resetting the main looper can leave GlobalSnapshotManager unable to wake Recomposer via
+        // idleMainLooper() alone.
+        Snapshot.sendApplyNotifications()
+        rule.mainClock.advanceTimeByFrame()
+        // The hand-over is posted to the main thread.
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        rule.mainClock.advanceTimeByFrame()
+        Snapshot.sendApplyNotifications()
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNode(shownOn("screen", "Removed Chase from Banking")).assertExists()
+        // About a second was left, not a fresh one and a half.
+        rule.mainClock.advanceTimeBy(1_400)
+        Snapshot.sendApplyNotifications()
+        rule.mainClock.advanceTimeBy(100)
+        rule.onNodeWithText("Removed Chase from Banking").assertDoesNotExist()
+        assertEquals(1, gone)
+    }
+
+    @Test
+    fun replacedByANewerMessageItIsGone() {
+        screen.registry.currentState = Lifecycle.State.RESUMED
+        var gone = 0
+        hosts()
+        BioKeyMessages.show("Lock removed from Chase", actionLabel = "Undo", onAction = {}, onGone = { gone++ })
+        rule.onNodeWithText("Lock removed from Chase").assertExists()
+        BioKeyMessages.show("Lock removed from Notes", actionLabel = "Undo", onAction = {})
+        rule.onNodeWithText("Lock removed from Notes").assertExists()
+        rule.runOnIdle { assertEquals(1, gone) }
     }
 }

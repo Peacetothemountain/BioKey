@@ -15,6 +15,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.security.LockStateTracker
+import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.feature.lock.BioKeyAccessibilityService
 import com.android.BioKey.feature.lock.ForegroundRules
@@ -57,10 +58,11 @@ class OnePromptTest {
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().clear().commit()
         SecurityVault.resetForTests()
-        LockStateTracker.lockAll()
+        LockStateTracker.resetForTests()
         LockScreenActivity.forgetResumeForTests()
         install(x, "Notes")
         install(y, "Diary")
+        install("com.android.settings", "Settings", system = true)
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         vault.setAppLock(x, true)
@@ -80,12 +82,13 @@ class OnePromptTest {
         ForegroundRules.resetSystemLists()
     }
 
-    private fun install(pkg: String, label: String) {
+    private fun install(pkg: String, label: String, system: Boolean = false) {
         shadowOf(context.packageManager).installPackage(PackageInfo().apply {
             packageName = pkg
             applicationInfo = ApplicationInfo().apply {
                 packageName = pkg
                 nonLocalizedLabel = label
+                if (system) flags = flags or ApplicationInfo.FLAG_SYSTEM
             }
         })
     }
@@ -122,6 +125,78 @@ class OnePromptTest {
         LockScreenActivity.setStateForTests(pkg)
         onScreen(window(4, null, whole, active = true))
         idle()
+    }
+
+    @Test
+    fun thePhonesPinScreenForARunningPromptIsKnownUntilAnotherAppComesForward() {
+        // Where a prompt's PIN entry opens as a screen of Settings' own, the engine knows it for
+        // what it is (BioKey's own screen doesn't count it as being left, nor does self-protection
+        // take it for a Settings page to guard), until something else comes to the front.
+        fun window(pkg: String, cls: String) = engine.get().onAccessibilityEvent(
+            AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+                packageName = pkg
+                className = cls
+            }
+        )
+        val pinScreen = "com.android.settings.password.ConfirmDeviceCredentialActivity"
+        // No prompt running: a screen of that name is just Settings.
+        window("com.android.settings", pinScreen)
+        assertFalse(BioKeyAccessibilityService.isConfirmingDeviceCredential)
+        SecurityEngine.INSTANCE.setPromptForTests(x)
+        try {
+            window("com.android.settings", pinScreen)
+            assertTrue(BioKeyAccessibilityService.isConfirmingDeviceCredential)
+            // Another app in front: it has gone.
+            val launcher = "com.google.android.apps.nexuslauncher"
+            onScreen(window(1, launcher, whole, active = true))
+            window(launcher, "$launcher.NexusLauncherActivity")
+            assertFalse(BioKeyAccessibilityService.isConfirmingDeviceCredential)
+            // And it never outlives the prompt it was for.
+            window("com.android.settings", pinScreen)
+            assertTrue(BioKeyAccessibilityService.isConfirmingDeviceCredential)
+            SecurityEngine.INSTANCE.setPromptForTests(null)
+            assertFalse(BioKeyAccessibilityService.isConfirmingDeviceCredential)
+        } finally {
+            SecurityEngine.INSTANCE.setPromptForTests(null)
+        }
+    }
+
+    @Test
+    fun bioKeyLeftFromThePhonesPinScreenLocksItself() {
+        // BioKey's screen, stopped behind the PIN screen of one of its own checks, keeps its
+        // session: that isn't leaving BioKey. Going Home from the PIN screen is, and nothing else
+        // would end the session then.
+        fun window(pkg: String, cls: String) = engine.get().onAccessibilityEvent(
+            AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+                packageName = pkg
+                className = cls
+            }
+        )
+        val pinScreen = "com.android.settings.password.ConfirmDeviceCredentialActivity"
+        val launcher = "com.google.android.apps.nexuslauncher"
+        LockStateTracker.onOwnAppUnlocked()
+        LockStateTracker.ownScreenShowing = false
+        SecurityEngine.INSTANCE.setPromptForTests(x)
+        try {
+            window("com.android.settings", pinScreen)
+            assertTrue(LockStateTracker.isOwnAppUnlocked())
+            onScreen(window(1, launcher, whole, active = true))
+            window(launcher, "$launcher.NexusLauncherActivity")
+            idle(2_000)
+            assertFalse(LockStateTracker.isOwnAppUnlocked())
+
+            // Answered, and BioKey's screen back in front: the session goes on.
+            LockStateTracker.onOwnAppUnlocked()
+            window("com.android.settings", pinScreen)
+            SecurityEngine.INSTANCE.setPromptForTests(null)
+            LockStateTracker.ownScreenShowing = true
+            window(context.packageName, "com.android.BioKey.feature.main.MainActivity")
+            idle(2_000)
+            assertTrue(LockStateTracker.isOwnAppUnlocked())
+        } finally {
+            SecurityEngine.INSTANCE.setPromptForTests(null)
+            LockStateTracker.ownScreenShowing = false
+        }
     }
 
     @Test

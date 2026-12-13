@@ -10,10 +10,17 @@ import com.android.BioKey.core.data.PasswordManager
  * [pkg] floats like those but the user locked it (Digital Wellbeing, with its icon turned on), so
  * every screen of it is that app's.
  */
-internal class UsageEvent(val type: Int, val pkg: String, val cls: String?, val time: Long, lockedOverlay: Boolean = false) {
-    val app: String? = if (pkg in ForegroundRules.SYSTEM_OVERLAYS && !lockedOverlay) null else PasswordManager.resolve(pkg, cls)
-    /** Which activity this is about. */
-    val activity: String get() = pkg + '/' + cls.orEmpty()
+internal class UsageEvent(
+    val type: Int,
+    val pkg: String,
+    val cls: String?,
+    val time: Long,
+    lockedOverlay: Boolean = false,
+    isSystemOverlay: Boolean = pkg in ForegroundRules.SYSTEM_OVERLAYS
+) {
+    val app: String? = if (isSystemOverlay && !lockedOverlay) null else PasswordManager.resolve(pkg, cls)
+    /** Which activity this is about, cached once so every lookup avoids string concatenation. */
+    val activity: String = "$pkg/${cls.orEmpty()}"
 }
 
 /**

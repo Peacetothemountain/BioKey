@@ -9,7 +9,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GppMaybe
+import androidx.compose.material.icons.rounded.GppMaybe
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -27,6 +28,7 @@ import androidx.compose.ui.unit.dp
  * [warning] (as an urgent card is: Review during a hold, setup after a reset), else the calm
  * secondary ones. Read whole by a screen reader, its list in order.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun Callout(
     text: String,
@@ -40,17 +42,17 @@ fun Callout(
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(20.dp),
         color = if (warning) lerp(colors.surfaceContainerHighest, colors.errorContainer, if (dark) 0.45f else 0.7f) else colors.secondaryContainer,
         contentColor = if (warning) colors.onErrorContainer else colors.onSecondaryContainer,
         // One stop for a screen reader: the note is read whole, its list in order.
         modifier = modifier.fillMaxWidth().semantics(mergeDescendants = true) { }
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Icon(Icons.Default.GppMaybe, contentDescription = null, modifier = Modifier.padding(top = 1.dp).size(20.dp.scaledWithText()))
+            Icon(Icons.Rounded.GppMaybe, contentDescription = null, modifier = Modifier.padding(top = 1.dp).size(20.dp.scaledWithText()))
             Spacer(Modifier.width(12.dp))
             Column {
-                if (headline != null) Text(headline, style = MaterialTheme.typography.titleSmall)
+                if (headline != null) Text(headline, style = MaterialTheme.typography.titleSmallEmphasized)
                 Text(text, style = MaterialTheme.typography.bodyMedium)
                 items.forEach { item ->
                     Row(Modifier.padding(start = 4.dp, top = 2.dp)) {

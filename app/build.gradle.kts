@@ -35,8 +35,13 @@ android {
         applicationId = "com.nbdesigns.biokey"
         minSdk = 31
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.0.4"
+        versionCode = 25
+        versionName = "2.0.4"
+    }
+
+    // BioKey ships English strings only; strip 85+ unused AndroidX locale tables from resources.arsc.
+    androidResources {
+        localeFilters += listOf("en")
     }
 
     signingConfigs {
@@ -82,11 +87,15 @@ android {
             // Marked too, so a build with self-protection is never mistaken for the Play build.
             if (selfProtectionInRelease) versionNameSuffix = (versionNameSuffix ?: "") + "-selfprotection"
         }
+        configureEach {
+            if (name == "nonMinifiedRelease") versionNameSuffix = "-nonminified-debugsigned"
+            if (name == "benchmarkRelease") versionNameSuffix = "-benchmark-debugsigned"
+        }
     }
 
     // What only self-protection needs (the accessibility config's view IDs): in the builds that have it.
-    sourceSets.getByName("debug").res.srcDir("src/selfProtection/res")
-    if (selfProtectionInRelease) sourceSets.getByName("release").res.srcDir("src/selfProtection/res")
+    sourceSets.getByName("debug").res.directories.add("src/selfProtection/res")
+    if (selfProtectionInRelease) sourceSets.getByName("release").res.directories.add("src/selfProtection/res")
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -181,6 +190,13 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/**/LICENSE.txt"
+            excludes += "/META-INF/*.version"
+            excludes += "/META-INF/*.kotlin_module"
+            // BioKey does not use kotlin-reflect or coroutines debug probes.
+            excludes += "/kotlin/*.kotlin_builtins"
+            excludes += "/kotlin/**/*.kotlin_builtins"
+            excludes += "/DebugProbesKt.bin"
         }
         jniLibs {
             useLegacyPackaging = false
@@ -250,7 +266,7 @@ kotlin {
 // release that only ever go to a test device or emulator: signed with the debug key, as the debug
 // build the device was set up with is, they install over it and keep its settings and locked apps.
 androidComponents {
-    onVariants(selector().withBuildType("nonMinifiedRelease")) { it.signingConfig.setConfig(android.signingConfigs.getByName("debug")) }
-    onVariants(selector().withBuildType("benchmarkRelease")) { it.signingConfig.setConfig(android.signingConfigs.getByName("debug")) }
+    onVariants(selector().withBuildType("nonMinifiedRelease")) { it.signingConfig.from(android.signingConfigs.getByName("debug")) }
+    onVariants(selector().withBuildType("benchmarkRelease")) { it.signingConfig.from(android.signingConfigs.getByName("debug")) }
 }
 

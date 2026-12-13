@@ -3,11 +3,12 @@ package com.android.BioKey
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import com.android.BioKey.core.data.AppCategory
@@ -51,17 +52,21 @@ class ProfilePickingTest {
         // The header's decorative loops hold still with animations off, so the screen can settle.
         android.provider.Settings.Global.putFloat(context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
         InstalledAppsCache.apps = listOf("Chase", "Signal", "Venmo", "Wallet").map { AppItem(pkg(it), it, AppCategory.GENERAL) }
-        InstalledAppsCache.version = 0
+        InstalledAppsCache.version = BioKeyApplication.packageChangeVersion.value
         SecurityVault.getInstance(context).awaitPendingWrites()
         context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().clear().commit()
         SecurityVault.resetForTests()
         vault = SecurityVault.getInstance(context)
         vault.setSetupCompletedSync(true)
         listOf("Chase", "Venmo", "Wallet").forEach { vault.moveAppToProfile(pkg(it), "profile_finance") }
-        LockStateTracker.lockAll()
+        LockStateTracker.resetForTests()
         ProtectionEngine.overrideModeForTests = ProtectionEngine.Mode.ACCESSIBILITY
         rule.setContent { BioKeyTheme { MainScreenExpressive(mode = ProtectionEngine.Mode.ACCESSIBILITY, onPauseRequested = {}) } }
         rule.onNodeWithContentDescription("Finance profile, 3 apps").performClick()
+        rule.waitForIdle()
+        // The page opens at its top: down to its apps, the search bar and chips pinned above them.
+        rule.onNode(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange))
+            .performScrollToKey(com.android.BioKey.feature.main.CONTROLS_KEY)
         rule.waitForIdle()
     }
 
@@ -78,7 +83,7 @@ class ProfilePickingTest {
         rule.onNodeWithText("Chase").performClick()
         rule.onNodeWithText("Venmo").performClick()
         rule.onNodeWithText("2 selected").assertIsDisplayed()
-        rule.onNodeWithText("Remove").performClick()
+        rule.onNodeWithText("Take out").performClick()
         rule.waitForIdle()
 
         assertNull(profileOf("Chase"))
@@ -111,7 +116,7 @@ class ProfilePickingTest {
         rule.onNodeWithText("3 selected").assertIsDisplayed()
         rule.onNodeWithText("Select none").performClick()
         rule.onNodeWithText("0 selected").assertIsDisplayed()
-        rule.onNodeWithText("Remove").performClick()
+        rule.onNodeWithText("Take out").performClick()
         rule.waitForIdle()
         // Nothing picked: the button does nothing.
         listOf("Chase", "Venmo", "Wallet").forEach { assertEquals("profile_finance", profileOf(it)) }

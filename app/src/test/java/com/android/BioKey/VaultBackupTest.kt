@@ -84,7 +84,9 @@ class VaultBackupTest {
         val fresh = freshVault()
         assertFalse(fresh.isAppLocked("com.example.chat"))
 
+        val versionBefore = fresh.bulkMutationVersion.value
         fresh.restoreState(VaultBackup.open(file, password))
+        assertEquals(versionBefore + 1, fresh.bulkMutationVersion.value)
         assertTrue(fresh.isAppLocked("com.example.chat"))
         assertFalse(fresh.isAppLocked("com.example.bank"))
         assertEquals(SecurityProfile.PRESET_FINANCE, fresh.profileOf("com.example.bank")?.id)
@@ -176,7 +178,19 @@ class VaultBackupTest {
     fun aRoundCountBioKeyWouldNeverUseIsRefused() {
         val file = VaultBackup.seal(freshVault().exportState(), password)
         assertThrows(VaultBackup.NotABackupException::class.java) { VaultBackup.open(file.withRounds(1), password) }
+        assertThrows(VaultBackup.NotABackupException::class.java) { VaultBackup.open(file.withRounds(1_200_001), password) }
         assertThrows(VaultBackup.NotABackupException::class.java) { VaultBackup.open(file.withRounds(Int.MAX_VALUE), password) }
+    }
+
+    @Test
+    fun oversizedFilesAndPasswordsAreRefusedBeforeKeyDerivation() {
+        val file = VaultBackup.seal(freshVault().exportState(), password)
+        assertThrows(VaultBackup.NotABackupException::class.java) {
+            VaultBackup.open(ByteArray(VaultBackup.MAX_BACKUP_BYTES + 1), password)
+        }
+        val hugePassword = CharArray(VaultBackup.MAX_PASSWORD_LENGTH + 1) { 'a' }
+        assertThrows(IllegalArgumentException::class.java) { VaultBackup.seal(freshVault().exportState(), hugePassword) }
+        assertThrows(VaultBackup.WrongPasswordException::class.java) { VaultBackup.open(file, hugePassword) }
     }
 
     @Test
@@ -282,5 +296,11 @@ class VaultBackupTest {
         vault.restoreState(backup().put("selfProtection", false))
         assertFalse(vault.isAccessibilitySelfProtectionEnabled())
         assertFalse(LockStateTracker.isSelfProtectionGranted())
+    }
+    @Test
+    fun aBackupIsNeverSealedUnderAPasswordShorterThanTheScreensAllow() {
+        assertThrows(IllegalArgumentException::class.java) {
+            VaultBackup.seal(freshVault().exportState(), "x".repeat(VaultBackup.MIN_PASSWORD_LENGTH - 1).toCharArray())
+        }
     }
 }

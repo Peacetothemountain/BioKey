@@ -7,6 +7,7 @@ import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
 import android.os.CancellationSignal
 import android.util.Log
 import androidx.annotation.VisibleForTesting
@@ -14,6 +15,7 @@ import com.android.BioKey.R
 import com.android.BioKey.core.diagnostics.EngineTrace
 import com.android.BioKey.core.diagnostics.LatencyMarks
 import java.lang.ref.WeakReference
+import com.android.BioKey.core.bestEffort
 
 /**
  * The single authentication path for BioKey: the system BiometricPrompt, exactly what Android's
@@ -38,14 +40,44 @@ class SecurityEngine private constructor() {
         const val ERROR_HW_UNAVAILABLE = BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE
         /** The prompt's Cancel, when it has one (face or fingerprint only): Android's code 13. */
         const val ERROR_NEGATIVE_BUTTON = 13
+        /**
+         * BioKey's own, not Android's: the owner chose "Use passphrase" on the prompt, or the prompt
+         * wasn't shown because the passphrase is the only way in just now ([passphraseStandsIn]).
+         */
+        const val ERROR_USE_PASSPHRASE = -1001
+        /** BioKey's own: Android reported a match the phone's hardware didn't back up ([UnlockProof]). */
+        const val ERROR_UNPROVEN = -1002
 
 
         fun isUserCancel(code: Int) = code == ERROR_USER_CANCELED || code == ERROR_CANCELED ||
             code == ERROR_NEGATIVE_BUTTON
 
-        private fun strongStatus(context: Context): Int? = runCatching {
+        /**
+         * BiometricManager.BIOMETRIC_ERROR_LOCKOUT, which Android keeps to itself but lists among
+         * canAuthenticate's answers: too many misses, for now. Only a face or fingerprint that is
+         * set up can be locked out, and the prompt says so itself, so it reads as one that works:
+         * a few wrong fingers must neither look like every fingerprint removed (a record, and a
+         * day's hold) nor let the screen lock in under "Face or fingerprint only".
+         */
+        private const val STATUS_LOCKED_OUT = 7
+
+        /** Android's answer about a strong face or fingerprint; tests give their own. */
+        @androidx.annotation.VisibleForTesting
+        @Volatile
+        internal var canAuthenticateStrong: (Context) -> Int? = { context ->
             context.getSystemService(BiometricManager::class.java)?.canAuthenticate(BIOMETRIC_STRONG)
-        }.getOrNull().also { lastStrongStatus = it }
+        }
+
+        private fun strongStatus(context: Context): Int? = runCatching { canAuthenticateStrong(context) }.getOrNull()
+            .let { if (it == STATUS_LOCKED_OUT) BiometricManager.BIOMETRIC_SUCCESS else it }.also { lastStrongStatus = it }
+
+        /**
+         * Tests only: handed each prompt as it would be started (what it was armed with, and its
+         * callback) in place of Android's, which a test can't answer. Null outside tests.
+         */
+        @androidx.annotation.VisibleForTesting
+        @Volatile
+        internal var promptsForTests: ((UnlockProof.Armed?, BiometricPrompt.AuthenticationCallback) -> Unit)? = null
 
         /** The last answer Android gave ([strongStatus]): for a screen's first frame, before it asks again. */
         @Volatile private var lastStrongStatus: Int? = null
@@ -80,6 +112,15 @@ class SecurityEngine private constructor() {
             status == BiometricManager.BIOMETRIC_SUCCESS || status == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ||
                 status == BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED || status == BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS
 
+        /**
+         * Faces and fingerprints are set up but switched off for apps in Android's settings
+         * (Android 15 and later, "Use for apps"). Unlike a sensor that can't be used, that is
+         * somebody's doing, with the screen lock: it is recorded as what it is.
+         */
+        @SuppressLint("InlinedApi")
+        fun strongSwitchedOffForApps(context: Context): Boolean =
+            strongStatus(context) == BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS
+
         /** [hasEnrolledStrongBiometric], as [ownerProven] asks it; tests set their own. */
         @androidx.annotation.VisibleForTesting
         @Volatile
@@ -103,6 +144,14 @@ class SecurityEngine private constructor() {
          */
         fun biometricOnly(context: Context): Boolean =
             SecurityVault.getInstance(context).isBiometricOnly() && hasStrongBiometric(context)
+
+        /**
+         * "Face or fingerprint only" is on and the owner has set a passphrase: that, not the screen
+         * lock, is the other way into a locked app. Offered on the prompt, and what is asked for
+         * when no face or fingerprint can be used at all.
+         */
+        fun passphraseStandsIn(context: Context): Boolean =
+            SecurityVault.getInstance(context).isBiometricOnly() && OwnerPassphrase.isSet(context)
     }
 
     private class Attempt(val packageName: String, val host: WeakReference<Activity>, val cancel: CancellationSignal) {
@@ -115,6 +164,7 @@ class SecurityEngine private constructor() {
     /** Tests: a prompt up for [packageName] (no window of its own: the phone's display), or none with null. */
     @VisibleForTesting
     internal fun setPromptForTests(packageName: String?) {
+        if (packageName == null) activeConfirmation = null
         active = packageName?.let { Attempt(it, WeakReference(null), CancellationSignal()) }
     }
 
@@ -125,19 +175,29 @@ class SecurityEngine private constructor() {
             field = value
         }
 
-    fun isAuthenticating(): Boolean = active != null
+    @Volatile private var activeConfirmation: Pair<WeakReference<Activity>, CancellationSignal>? = null
+
+    fun isAuthenticating(): Boolean = active != null || activeConfirmation != null
+
+    fun isConfirmingOwnerFor(host: Activity): Boolean = activeConfirmation?.first?.get() === host
 
     fun isAuthenticatingFor(packageName: String): Boolean = active?.packageName == packageName
 
     /** The display of the screen showing the running prompt (a lock screen, BioKey), if one is and it is known. */
-    fun promptDisplayId(): Int? = runCatching { active?.host?.get()?.display?.displayId }.getOrNull()
+    fun promptDisplayId(): Int? = runCatching { (active?.host ?: activeConfirmation?.first)?.get()?.display?.displayId }.getOrNull()
 
     /** Cancels the running prompt (only if it belongs to [forPackage], when given). */
     fun resetAuthenticatingState(forPackage: String? = null) {
+        if (forPackage == null) {
+            activeConfirmation?.let {
+                activeConfirmation = null
+                bestEffort { it.second.cancel() }
+            }
+        }
         val attempt = active ?: return
         if (forPackage != null && attempt.packageName != forPackage) return
         active = null
-        runCatching { attempt.cancel.cancel() }
+        bestEffort { attempt.cancel.cancel() }
     }
 
     /**
@@ -145,10 +205,14 @@ class SecurityEngine private constructor() {
      * this, so it can't cancel the prompt of a newer screen for the same app.
      */
     fun resetAuthenticatingStateFor(host: Activity) {
+        activeConfirmation?.takeIf { it.first.get() === host }?.let {
+            activeConfirmation = null
+            bestEffort { it.second.cancel() }
+        }
         val attempt = active ?: return
         if (attempt.host.get() !== host) return
         active = null
-        runCatching { attempt.cancel.cancel() }
+        bestEffort { attempt.cancel.cancel() }
     }
 
     /**
@@ -165,13 +229,26 @@ class SecurityEngine private constructor() {
         onRefused: (String) -> Unit = {},
         /** For what erases or hides nothing (sharing the log): the screen lock when the sensor can't be used. */
         screenLockIfSensorUnusable: Boolean = false,
+        /**
+         * A match the phone's hardware didn't prove ([UnlockProof]), where the owner's passphrase
+         * stands in: the caller asks for that instead. Without it, [onRefused] says to try again.
+         */
+        onUnproven: (() -> Unit)? = null,
         onConfirmed: () -> Unit
     ) {
         val app = activity.applicationContext
-        val strong = hasStrongBiometric(activity)
+        val status = strongStatus(activity)
+        val strong = status == BiometricManager.BIOMETRIC_SUCCESS
+        // Where the passphrase stands in for a face or fingerprint, the screen lock never does:
+        // whoever asks is sent to the passphrase first ([ERROR_USE_PASSPHRASE]'s counterpart inside
+        // BioKey), and nothing here falls back to it.
+        if (!strong && passphraseStandsIn(activity)) {
+            onRefused(activity.getString(R.string.prompt_biometric_unavailable))
+            return
+        }
         // Set up but unusable right now (a fault, an update pending): not the screen lock instead.
         // Nothing here needs doing this minute, and the PIN mustn't be enough to erase records.
-        if (!strong && hasEnrolledStrongBiometric(activity) && !screenLockIfSensorUnusable) {
+        if (!strong && isEnrolled(status) && !screenLockIfSensorUnusable) {
             onRefused(activity.getString(R.string.prompt_biometric_unavailable))
             return
         }
@@ -179,15 +256,42 @@ class SecurityEngine private constructor() {
         var record: Long? = null
         val ownMisses = mutableMapOf<Long, Int>()
         val cancel = CancellationSignal()
+        resetAuthenticatingStateFor(activity)
+        val entry = WeakReference(activity) to cancel
+        activeConfirmation = entry
+        val proof = UnlockProof.arm(app)
+        // As on a lock screen: where the passphrase stands in and there is no proof to ask for,
+        // the passphrase is asked for, not a match taken on Android's word.
+        if (proof == null && onUnproven != null && passphraseStandsIn(app)) {
+            if (activeConfirmation === entry) activeConfirmation = null
+            UnlockProof.saidInstead(app)
+            onUnproven()
+            return
+        }
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                // An answer for a check since cancelled (its screen left, another asked in its
+                // place) confirms nothing and goes on to nothing.
+                val current = activeConfirmation === entry
+                if (current) activeConfirmation = null
+                // A match with nothing from the phone's hardware behind it confirms nothing.
+                if (!UnlockProof.confirmed(app, proof)) {
+                    if (!current) return
+                    if (onUnproven != null && passphraseStandsIn(app)) onUnproven()
+                    else onRefused(activity.getString(R.string.prompt_unproven))
+                    return
+                }
                 // Misses this prompt saw, then a match: the owner's, gone like on any prompt.
                 UnlockAttempts.onUnlocked(
                     app, activity.packageName, brand,
                     biometric = result.authenticationType == BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC,
                     ownMisses = ownMisses
                 )
-                if (result.authenticationType == BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC) {
+                // Told even for a check already cancelled, as on a lock screen: a match is a match.
+                if (!current) return
+                if (result.authenticationType == BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC &&
+                    LockStateTracker.isOwnAppUnlocked()
+                ) {
                     ownAppOpenedWithBiometric = true
                 }
                 onConfirmed()
@@ -201,6 +305,7 @@ class SecurityEngine private constructor() {
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (activeConfirmation === entry) activeConfirmation = null
                 if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT || errorCode == ERROR_LOCKOUT_PERMANENT) {
                     UnlockAttempts.onLockedOut(app, activity.packageName, brand, record)
                 }
@@ -224,8 +329,9 @@ class SecurityEngine private constructor() {
                 }
                 .setConfirmationRequired(false)
                 .build()
-                .authenticate(cancel, activity.mainExecutor, callback)
+                .authenticate(proof, cancel, activity, callback)
         } catch (e: Exception) {
+            if (activeConfirmation === entry) activeConfirmation = null
             onRefused(activity.getString(R.string.prompt_unavailable))
         }
     }
@@ -236,6 +342,14 @@ class SecurityEngine private constructor() {
      */
     @Volatile var ownAppOpenedWithBiometric = false
         @androidx.annotation.VisibleForTesting internal set
+
+    /**
+     * BioKey was opened with the owner's passphrase: as much the owner's own doing as a face or
+     * fingerprint ([ownerProven]), since knowing the phone's screen lock isn't knowing it.
+     */
+    fun ownAppOpenedWithPassphrase() {
+        ownAppOpenedWithBiometric = true
+    }
 
     /** BioKey locked itself: whatever it was opened with no longer proves anything ([ownerProven]). */
     fun forgetOwnProof() {
@@ -252,7 +366,9 @@ class SecurityEngine private constructor() {
         packageName: String,
         onSuccess: () -> Unit,
         onError: (Int, CharSequence) -> Unit = { _, _ -> },
-        promptTitle: String? = null
+        promptTitle: String? = null,
+        /** Whether this screen can ask for the owner's passphrase itself ([ERROR_USE_PASSPHRASE]). */
+        passphraseEntry: Boolean = false
     ) {
         val running = active
         if (running != null && running.packageName == packageName && running.host.get() === activity && !activity.isFinishing) {
@@ -265,18 +381,54 @@ class SecurityEngine private constructor() {
         active = attempt
         val app = activity.applicationContext
         val name = appName.ifBlank { activity.getString(R.string.brand_name) }
-        val faceOrFingerOnly = biometricOnly(activity)
+        val vaultBiometricOnly = SecurityVault.getInstance(activity).isBiometricOnly()
+        val strongCheck = if (vaultBiometricOnly) strongStatus(activity) else null
+        val faceOrFingerOnly = vaultBiometricOnly && strongCheck == BiometricManager.BIOMETRIC_SUCCESS
+        val passphrase = passphraseEntry && vaultBiometricOnly && OwnerPassphrase.isSet(activity)
         BiometricEnrollment.checkSoon(activity)
+        // "Face or fingerprint only" with a passphrase set, and no face or fingerprint that can be
+        // used right now: the passphrase is asked for, not the screen lock, which is exactly what
+        // someone who had removed the fingerprints would know.
+        if (passphrase && !faceOrFingerOnly) {
+            active = null
+            onError(ERROR_USE_PASSPHRASE, "")
+            return
+        }
         // "Face or fingerprint only" is on, but the face or fingerprint can't be used right now (a
-        // sensor fault, an update pending): the screen lock is allowed so the owner isn't locked out,
-        // and that's recorded.
-        if (!faceOrFingerOnly && SecurityVault.getInstance(activity).isBiometricOnly() && hasEnrolledStrongBiometric(activity)) {
-            ProtectionGaps.recordOncePerProcess(activity, ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE)
+        // sensor fault, an update pending, or switched off for apps in Android's settings): the
+        // screen lock is allowed so the owner isn't locked out, and that's recorded, as which it was.
+        if (!faceOrFingerOnly && vaultBiometricOnly && isEnrolled(strongCheck)) {
+            @SuppressLint("InlinedApi")
+            val switchedOff = strongCheck == BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS
+            ProtectionGaps.recordOncePerProcess(
+                activity,
+                if (switchedOff) ProtectionGaps.Change.BIOMETRIC_OFF_FOR_APPS else ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE
+            )
+        } else if (faceOrFingerOnly) {
+            // Usable again: switched off (or failing) another time is recorded another time.
+            ProtectionGaps.passed(ProtectionGaps.Change.BIOMETRIC_OFF_FOR_APPS, ProtectionGaps.Change.BIOMETRIC_UNAVAILABLE)
         }
 
+        val proof = UnlockProof.arm(app)
+        // Where the passphrase stands in, nothing opens on Android's word alone: with no proof to
+        // ask the phone's hardware for (its key can't be made or used), the passphrase is asked for.
+        if (proof == null && passphrase) {
+            active = null
+            UnlockProof.saidInstead(app)
+            onError(ERROR_USE_PASSPHRASE, "")
+            return
+        }
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                if (packageName == app.packageName) {
+                // A match with nothing from the phone's hardware behind it opens nothing.
+                if (!UnlockProof.confirmed(app, proof)) {
+                    if (active !== attempt) return
+                    active = null
+                    onError(ERROR_UNPROVEN, activity.getString(R.string.prompt_unproven))
+                    return
+                }
+                // Only the prompt still asked for says what opened BioKey: not one since superseded.
+                if (packageName == app.packageName && active === attempt) {
                     ownAppOpenedWithBiometric = result.authenticationType == BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC
                 }
                 // Told even for a prompt already superseded (a fold restarted it): a match is a match.
@@ -321,8 +473,15 @@ class SecurityEngine private constructor() {
                     if (faceOrFingerOnly) {
                         // No "Use PIN": someone who knows the screen lock can't use it here.
                         setAllowedAuthenticators(BIOMETRIC_STRONG)
-                        setNegativeButton(activity.getString(R.string.prompt_cancel), activity.mainExecutor) { _, _ ->
-                            callback.onAuthenticationError(ERROR_NEGATIVE_BUTTON, "Cancel")
+                        if (passphrase) {
+                            // In Cancel's place (Back still cancels): the other way in.
+                            setOtherWayIn(activity.getString(R.string.prompt_use_passphrase), activity) {
+                                callback.onAuthenticationError(ERROR_USE_PASSPHRASE, "")
+                            }
+                        } else {
+                            setNegativeButton(activity.getString(R.string.prompt_cancel), activity.mainExecutor) { _, _ ->
+                                callback.onAuthenticationError(ERROR_NEGATIVE_BUTTON, "Cancel")
+                            }
                         }
                     } else {
                         setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
@@ -330,12 +489,41 @@ class SecurityEngine private constructor() {
                 }
                 .setConfirmationRequired(false)
                 .build()
-                .authenticate(attempt.cancel, activity.mainExecutor, callback)
+                .authenticate(proof, attempt.cancel, activity, callback)
             LatencyMarks.mark("prompt", packageName)
         } catch (e: Exception) {
             Log.e(TAG, "Failed starting BiometricPrompt: ${e.javaClass.simpleName}")
             if (active === attempt) active = null
             onError(ERROR_HW_UNAVAILABLE, activity.getString(R.string.prompt_unavailable))
         }
+    }
+
+    /** Starts the prompt, with [proof]'s challenge for the phone's hardware to sign if there is one. */
+    private fun BiometricPrompt.authenticate(
+        proof: UnlockProof.Armed?,
+        cancel: CancellationSignal,
+        activity: Activity,
+        callback: BiometricPrompt.AuthenticationCallback
+    ) {
+        promptsForTests?.let { return it(proof, callback) }
+        if (proof != null) authenticate(proof.crypto, cancel, activity.mainExecutor, callback)
+        else authenticate(cancel, activity.mainExecutor, callback)
+    }
+
+    /**
+     * Another way in, where the prompt's Cancel would be. From Android 16 QPR2 the prompt has a
+     * place of its own for one (a "fallback option", shown with a key icon); before that it is the
+     * prompt's one button, a use Android's own documentation gives it.
+     */
+    private fun BiometricPrompt.Builder.setOtherWayIn(text: String, activity: Activity, onChosen: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
+        ) {
+            val added = runCatching {
+                addFallbackOption(text, BiometricManager.ICON_TYPE_PASSWORD, activity.mainExecutor) { _, _ -> onChosen() }
+            }.isSuccess
+            if (added) return
+        }
+        setNegativeButton(text, activity.mainExecutor) { _, _ -> onChosen() }
     }
 }
