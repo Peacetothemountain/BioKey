@@ -6,6 +6,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.hasAnyAncestor
@@ -136,6 +137,7 @@ class MessagesTest {
         rule.onNodeWithText("Lock removed from Chase").assertExists()
         assertEquals(0, gone)
         rule.mainClock.advanceTimeBy(500)
+        Snapshot.sendApplyNotifications()
         rule.mainClock.advanceTimeBy(1_000)
         rule.onNodeWithText("Lock removed from Chase").assertDoesNotExist()
         assertEquals(1, gone)
@@ -154,15 +156,21 @@ class MessagesTest {
         org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(500))
         rule.onNode(shownOn("sheet", "Removed Chase from Banking")).assertExists()
         rule.runOnIdle { sheetOpen = false }
+        // Flush Compose snapshots explicitly: with autoAdvance = false, a prior Robolectric test
+        // resetting the main looper can leave GlobalSnapshotManager unable to wake Recomposer via
+        // idleMainLooper() alone.
+        Snapshot.sendApplyNotifications()
         rule.mainClock.advanceTimeByFrame()
         // The hand-over is posted to the main thread.
         org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        rule.mainClock.advanceTimeByFrame()
+        Snapshot.sendApplyNotifications()
         rule.mainClock.advanceTimeBy(300)
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
-        rule.mainClock.advanceTimeBy(100)
         rule.onNode(shownOn("screen", "Removed Chase from Banking")).assertExists()
         // About a second was left, not a fresh one and a half.
-        rule.mainClock.advanceTimeBy(1_500)
+        rule.mainClock.advanceTimeBy(1_400)
+        Snapshot.sendApplyNotifications()
+        rule.mainClock.advanceTimeBy(100)
         rule.onNodeWithText("Removed Chase from Banking").assertDoesNotExist()
         assertEquals(1, gone)
     }
