@@ -11,6 +11,7 @@ import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NoEncryption
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PhonelinkLock
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
@@ -27,6 +28,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.android.BioKey.R
+import com.android.BioKey.core.security.HandoffMode
 import com.android.BioKey.core.security.ProtectionEngine
 import com.android.BioKey.core.security.ProtectionGaps
 import com.android.BioKey.core.security.SecurityVault
@@ -69,8 +71,30 @@ internal fun LazyListScope.homeCards(
     /** The phone's screen lock is gone, so locked apps open without a check ([ScreenLockWatch]). */
     screenLockMissing: Boolean = false,
     /** The one calm offer to show, if any ([chooseOffer]). */
-    offer: HomeOffer? = null
+    offer: HomeOffer? = null,
+    /** Active hand-off lockdown state, when someone is borrowing the phone. */
+    handoffState: HandoffMode.State = HandoffMode.State(),
+    onEndHandoff: () -> Unit = {},
+    /** Number of BioKey-locked apps also locked by Android's built-in App lock. */
+    doubleLockedCount: Int = 0,
+    onResolveDoubleLocked: () -> Unit = {}
 ) {
+    if (handoffState.active) {
+        item(key = "handoff_active") {
+            val label = handoffState.allowedLabel
+            ActionCard(
+                icon = Icons.Rounded.PhonelinkLock,
+                title = stringResource(R.string.handoff_card_title),
+                subtitle = if (!label.isNullOrBlank()) stringResource(R.string.handoff_card_body_app, label)
+                else stringResource(R.string.handoff_card_body_all),
+                modifier = Modifier.animateItem()
+            ) {
+                FilledTonalButton(onClick = onEndHandoff, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.handoff_end))
+                }
+            }
+        }
+    }
     // Which card, if any, is the page's one urgent card ([urgentCard]).
     val notProtecting = look.action != null && vault.isSetupCompleted()
     val urgent = urgentCard(
@@ -304,6 +328,22 @@ internal fun LazyListScope.homeCards(
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.semantics { contentDescription = lockDescription }
                 ) { Text(stringResource(R.string.settings_lock_action)) }
+            }
+        }
+    }
+
+    if (offer == null && doubleLockedCount > 0) {
+        item(key = "double_locked") {
+            ActionCard(
+                icon = Icons.Rounded.PhonelinkLock,
+                title = stringResource(R.string.card_double_locked_title),
+                subtitle = pluralStringResource(R.plurals.card_double_locked_body, doubleLockedCount, doubleLockedCount),
+                inline = true,
+                modifier = Modifier.animateItem()
+            ) {
+                FilledTonalButton(onClick = onResolveDoubleLocked, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.card_double_locked_action))
+                }
             }
         }
     }

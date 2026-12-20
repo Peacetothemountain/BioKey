@@ -104,15 +104,10 @@ class BioKeyAccessibilityService : AccessibilityService() {
         private const val COVERED_WITH_MS = 3_000L
 
         /** With no cover up to check, how long a lock screen has to come up before its app is sent Home ([raiseShield]). */
-        private const val LOCK_SCREEN_CHECK_MS = 1_000L
+        private const val LOCK_SCREEN_CHECK_MS = LockDecisionCoordinator.LOCK_SCREEN_CHECK_MS
 
         /** How long an app over the keyguard has for its events to name its screen the lock-screen camera's ([awaitKeyguardScreen]). */
         private const val KEYGUARD_SCREEN_WAIT_MS = 500L
-
-        /** With sessions kept through a screen-off, how often the phone is asked whether it has locked ([checkPhoneLockInTheDark]). */
-        private const val PHONE_LOCK_CHECK_MS = 2_000L
-        /** Upper bound for [checkPhoneLockInTheDark] once Smart Lock is confirmed holding the phone unlocked. */
-        private const val PHONE_LOCK_CHECK_MAX_MS = 15_000L
 
         /** Window events, always on. Clicks and content changes only while needed: see [applyEventTypes]. */
         private const val BASE_EVENT_TYPES = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED
@@ -259,8 +254,8 @@ class BioKeyAccessibilityService : AccessibilityService() {
     internal val androidLock = AndroidAppLockWatch(this, mainHandler, object : AndroidAppLockWatch.Host {
         override fun windowList() = this@BioKeyAccessibilityService.windowList()
         override fun knownPackage(windowId: Int) = windowPackages[windowId]
-        override fun isLocked(pkg: String) = vault.isAppLocked(pkg)
-        override fun isUnlocked(pkg: String) = LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))
+        override fun isLocked(pkg: String) = isEffectivelyLocked(pkg)
+        override fun isUnlocked(pkg: String) = LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))
         override fun isBiometricOnly() = vault.isBiometricOnly()
         override fun lowerTapCover(now: Long) = this@BioKeyAccessibilityService.lowerTapCover(now)
         override fun guarded(what: String, block: () -> Unit) = this@BioKeyAccessibilityService.guarded(what, block)
@@ -270,8 +265,8 @@ class BioKeyAccessibilityService : AccessibilityService() {
 
     /** Which sessions are on screen, which have left, which locked apps to cover: see [SessionRules]. */
     private val rules = SessionRules(object : SessionRules.Env {
-        override fun isLocked(pkg: String) = vault.isAppLocked(pkg)
-        override fun timeoutOf(pkg: String) = vault.getTimeoutMode(pkg)
+        override fun isLocked(pkg: String) = isEffectivelyLocked(pkg)
+        override fun timeoutOf(pkg: String) = effectiveTimeout(pkg)
         override fun isLauncher(pkg: String) = this@BioKeyAccessibilityService.isLauncher(pkg)
         override fun isHopTarget(pkg: String) = this@BioKeyAccessibilityService.isHopTarget(pkg)
         override fun mayCover(pkg: String) = isCoverableByVisibility(pkg) && !isLauncher(pkg) && pkg !in maskedApps() &&
@@ -684,16 +679,17 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private fun anySession(): Boolean =
         ::vault.isInitialized && vault.getLockedPackages().any { LockStateTracker.isAppUnlocked(it, vault.getTimeoutMode(it)) }
 
+    private fun isEffectivelyLocked(pkg: String): Boolean =
+        LockDecisionCoordinator.isEffectivelyLocked(this, vault, pkg, isLauncher = isLauncher(pkg))
+
+    private fun effectiveTimeout(pkg: String) = LockDecisionCoordinator.timeoutMode(vault, packageName, pkg)
+
     /**
      * A locked app that isn't unlocked and should be covered right now. [ignoreAbandoned]: the
      * user just tapped it, so a lock screen they left a moment ago doesn't count.
      */
     private fun needsCover(pkg: String, ignoreAbandoned: Boolean = false): Boolean =
-        pkg != packageName &&
-            vault.isAppLocked(pkg) &&
-            !LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg)) &&
-            (ignoreAbandoned || !LockStateTracker.isRecentlyAbandoned(pkg)) &&
-            !(LockScreenActivity.isLockScreenResumed && LockScreenActivity.activeLockedTarget == pkg)
+        LockDecisionCoordinator.needsCover(this, vault, pkg, isLauncher = isLauncher(pkg), ignoreAbandoned = ignoreAbandoned)
 
     private fun needsSelfProtectionMonitoring(): Boolean =
         SecurityVault.selfProtectionAvailable &&
@@ -834,7 +830,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
             val target = resolvedTarget ?: resolveForegroundPackage(event) ?: return
             // A chat head or floating widget of an app that isn't locked says nothing about which
             // app is in front. A locked app's own floating window is still covered (fail closed).
-            if (!vault.isAppLocked(target) && isFloatingWindow(event.windowId)) {
+            if (!isEffectivelyLocked(target) && isFloatingWindow(event.windowId)) {
                 scheduleReconcile()
                 return
             }
@@ -890,7 +886,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
     private fun predictLaunch(event: AccessibilityEvent) {
         // A tap on anything else (a folder named like the app, another app) ends the wait for one.
         expectedLaunch = null
-        if (!vault.isProtectionActive() || shield.isShowing || LockScreenActivity.isLockScreenResumed) return
+        if (!LockDecisionCoordinator.isProtectionEffective(vault) || shield.isShowing || LockScreenActivity.isLockScreenResumed) return
         // The launcher is in front: a trip to a helper app has ended, whether or not a pass over
         // the screen has said so yet. Its app, tapped in Recents to go back, is covered at the tap.
         event.packageName?.toString()?.let { LockStateTracker.onForegroundChanged(it, vault::getTimeoutMode) }
@@ -1351,7 +1347,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         // delivered while it is in front).
         val launcherNowInFront = isLauncher(frontApp)
         if (launcherInFront != launcherNowInFront) watchLauncher(launcherNowInFront)
-        val coverAllowed = vault.isProtectionActive() && !shield.isShowing && !LockScreenActivity.isLockScreenResumed &&
+        val coverAllowed = LockDecisionCoordinator.isProtectionEffective(vault) && !shield.isShowing && !LockScreenActivity.isLockScreenResumed &&
             !SecurityEngine.INSTANCE.isAuthenticating()
         // A launcher coming back doesn't always say so: the window list does.
         if (isLauncher(frontApp)) {
@@ -1381,7 +1377,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         // So does what a lock screen hides: the locked apps under it are asked for with it (their
         // sessions may end meanwhile, as the screen goes off: looked at as the prompt asks).
         if (!ownPromptOnly && !LockScreenActivity.isLockScreenResumed) {
-            lockedOnScreen = visible.filterTo(LinkedHashSet()) { vault.isAppLocked(it) }
+            lockedOnScreen = visible.filterTo(LinkedHashSet()) { isEffectivelyLocked(it) }
         }
         // Apps a prompt named beside its own a moment ago, on screen now: unlocked by it.
         for (pkg in visible) LockStateTracker.claimNamed(pkg)
@@ -1620,7 +1616,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
 
         // Swiping to Overview from a lock that was never passed: don't leave the app a tap away.
         if (isRecents && previous != null && previous != packageName &&
-            vault.isAppLocked(previous) && !LockStateTracker.isAppUnlocked(previous, vault.getTimeoutMode(previous))
+            isEffectivelyLocked(previous) && !LockStateTracker.isAppUnlocked(previous, effectiveTimeout(previous))
         ) {
             Log.i(TAG, "Overview opened from locked $previous; going Home")
             foregroundPackage = target
@@ -1644,7 +1640,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         // mode does the same). Anything else, and it must still reach the screen in time.
         rules.noteInFront(target, SystemClock.elapsedRealtime())
 
-        if (isLauncher || !vault.isAppLocked(target)) {
+        if (isLauncher || !isEffectivelyLocked(target)) {
             // A tap-predicted cover outlives launcher events (the app is still on its way) but
             // not a different app taking the screen.
             val keep = LockStateTracker.isRegularLockPending(shield.targetPackage.orEmpty()) ||
@@ -1653,7 +1649,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (LockStateTracker.isAppUnlocked(target, vault.getTimeoutMode(target))) {
+        if (LockStateTracker.isAppUnlocked(target, effectiveTimeout(target))) {
             LockStateTracker.onAppVisible(target)
             rules.noteOnScreen(target)
             shield.hide()
@@ -1737,7 +1733,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
      */
     private fun coverLeftOnScreen(pkg: String, why: String = "on screen as the phone locked") {
         // A home screen is never covered, even one left switched on.
-        if (!isRunning || isLauncher(pkg) || !vault.isProtectionActive() || !needsCover(pkg)) return
+        if (!isRunning || isLauncher(pkg) || (!vault.isProtectionActive() && !com.android.BioKey.core.security.HandoffMode.isActive) || !needsCover(pkg)) return
         DiagnosticLog.log("Covered $pkg ($why)")
         LockStateTracker.setRegularLockPending(pkg)
         launchLockScreen(pkg, isSelfProtection = false, behindKeyguard = true)
@@ -1843,12 +1839,11 @@ class BioKeyAccessibilityService : AccessibilityService() {
      * on screen is covered behind the keyguard ([onLockAll]). Window changes in the dark say so
      * too; this is for a lock they missed.
      */
-    private var phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
+    private val phoneLockBackoff = LockDecisionCoordinator.PhoneLockBackoff()
 
     private fun checkPhoneLockInTheDark() {
-        phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
         mainHandler.removeCallbacks(phoneLockCheck)
-        mainHandler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+        mainHandler.postDelayed(phoneLockCheck, phoneLockBackoff.reset())
     }
 
     private val phoneLockCheck: Runnable = Runnable {
@@ -1856,10 +1851,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
             if (!isRunning || !LockStateTracker.awaitingPhoneLock || isInteractive()) return@guarded
             LockStateTracker.onDeviceLockState(isDeviceLocked(), ::isKeyguardUpInTheDark)
             if (LockStateTracker.awaitingPhoneLock) {
-                if (LockStateTracker.isTrustedKeyguardSeen) {
-                    phoneLockCheckDelay = (phoneLockCheckDelay * 2).coerceAtMost(PHONE_LOCK_CHECK_MAX_MS)
-                }
-                mainHandler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+                mainHandler.postDelayed(phoneLockCheck, phoneLockBackoff.nextDelay(LockStateTracker.isTrustedKeyguardSeen))
             }
         }
     }

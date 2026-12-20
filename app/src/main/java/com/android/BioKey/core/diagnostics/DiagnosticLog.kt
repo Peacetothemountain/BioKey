@@ -7,6 +7,8 @@ import android.provider.Settings
 import androidx.core.content.edit
 import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.data.AppText
+import com.android.BioKey.core.security.HandoffMode
+import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.core.security.TrustedClock
 import com.android.BioKey.core.security.UnlockAttempts
 import java.io.File
@@ -40,11 +42,32 @@ object DiagnosticLog {
     private const val PREFS = "biokey_diagnostics"
     private const val KEY_ENABLED = "enabled"
 
+    /** High-level category for filtering the in-app diagnostic viewer without changing log format. */
+    enum class Category { LOCK, UNLOCK, SESSION, SECURITY, ENGINE }
+
     /**
      * [at] on [TrustedClock]; [elapsed] and [boot] when, on the clock since boot, and [net] whether
      * [at] is on the network's time: aged like BioKey's records ([UnlockAttempts.Ageing]).
      */
-    data class Entry(val at: Long, val text: String, val elapsed: Long = 0L, val boot: Int = -1, val net: Boolean = true)
+    data class Entry(val at: Long, val text: String, val elapsed: Long = 0L, val boot: Int = -1, val net: Boolean = true) {
+        /** Classifies this entry for filtering in the diagnostic log viewer. */
+        fun category(): Category {
+            val lower = text.lowercase(Locale.ROOT)
+            return when {
+                "tamper" in lower || "integrity" in lower || "failed" in lower || "biometric" in lower ||
+                    "passphrase" in lower || "self-protection" in lower || "cleared" in lower ||
+                    "screen lock" in lower || "hand-off" in lower || "handoff" in lower -> Category.SECURITY
+                "unlocked" in lower && "all sessions" !in lower -> Category.UNLOCK
+                "session" in lower || "left the screen" in lower || "hop" in lower ||
+                    "grace" in lower || "timed out" in lower -> Category.SESSION
+                "engine" in lower || "service" in lower || "compatibility" in lower || "paused" in lower ||
+                    "resumed" in lower || "backup" in lower || "backed up" in lower ||
+                    "restored" in lower || "merged" in lower || "diagnostic" in lower ||
+                    "schedule" in lower || "boot" in lower -> Category.ENGINE
+                else -> Category.LOCK
+            }
+        }
+    }
 
     /** The phone's restart count, read at [init]; -1 before (those entries age only on network time). */
     @Volatile private var boot = -1
@@ -194,6 +217,39 @@ object DiagnosticLog {
         val api = if (minor > 0) "$sdkInt.$minor" else "$sdkInt"
         val preview = if (previewSdkInt > 0) ", preview $previewSdkInt" else ""
         return "Android $releaseOrCodename (API $api$preview)"
+    }
+
+    /**
+     * Anonymized support summary safe to copy or paste into bug reports: never includes any
+     * package names, app labels, profile names, or unlock timestamps.
+     */
+    fun anonymizedSummary(context: Context, engine: String): String {
+        val version = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" }
+        }.getOrDefault("?")
+        val sdkFull = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) Build.VERSION.SDK_INT_FULL else 0
+        val androidLabel = formatAndroidVersion(
+            releaseOrCodename = Build.VERSION.RELEASE_OR_CODENAME,
+            sdkInt = Build.VERSION.SDK_INT,
+            sdkIntFull = sdkFull,
+            previewSdkInt = Build.VERSION.PREVIEW_SDK_INT
+        )
+        val vault = runCatching { SecurityVault.getInstance(context) }.getOrNull()
+        val lockedCount = vault?.getLockedPackages()?.size ?: 0
+        val profileCount = vault?.profilesFlow?.value?.size ?: 0
+        val biometricOnly = vault?.isBiometricOnly() ?: false
+        val discreetCover = vault?.isDiscreetCoverEnabled() ?: false
+        val relock = vault?.timeoutModeFlow?.value?.name ?: "?"
+        val counts = entries().groupingBy { it.category() }.eachCount()
+        return buildString {
+            appendLine("BioKey support summary (anonymized)")
+            appendLine("BioKey $version · $androidLabel · ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("Engine: $engine · Default re-lock: $relock")
+            appendLine("Locked apps: $lockedCount · Profiles: $profileCount · Hand-off: ${HandoffMode.isActive}")
+            appendLine("Biometric-only: $biometricOnly · Discreet cover: $discreetCover")
+            append("Log entries: ")
+            append(Category.entries.joinToString(", ") { "${it.name.lowercase(Locale.ROOT)}=${counts[it] ?: 0}" })
+        }
     }
 
     /** The whole log as text for sharing, newest last, with what's needed to read it. */

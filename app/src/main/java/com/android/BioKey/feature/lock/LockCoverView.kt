@@ -664,17 +664,26 @@ class LockCoverView(context: Context) : FrameLayout(context) {
         appIcon: Drawable?,
         isBioKey: Boolean,
         accent: Int? = appIcon?.let { AppInfoCache.accentOf(it, resources) },
-        dark: Boolean? = null
+        dark: Boolean? = null,
+        discreet: Boolean = false
     ) {
-        followScheme(if (isBioKey) null else dark)
+        val masked = discreet && !isBioKey
+        followScheme(if (isBioKey || masked) null else dark)
         boundAsBioKey = isBioKey
         logo.visibility = if (isBioKey) VISIBLE else GONE
         icon.visibility = if (isBioKey) GONE else VISIBLE
         name.visibility = icon.visibility
-        name.text = label
+        val displayLabel = if (masked) context.getString(R.string.lock_cover_discreet_title) else label
+        name.text = displayLabel
         brandMark.isVisible = !isBioKey && !actions.isVisible && !isPassphraseEntryShowing
-        setIcon(appIcon, accent)
-        describeLocked(if (isBioKey) context.getString(R.string.lock_screen_locked) else context.getString(R.string.lock_cover_app_locked, label))
+        setIcon(if (masked) null else appIcon, if (masked) null else accent)
+        describeLocked(
+            when {
+                isBioKey -> context.getString(R.string.lock_screen_locked)
+                masked -> displayLabel
+                else -> context.getString(R.string.lock_cover_app_locked, label)
+            }
+        )
         setStatus(null, permanentLockout = false)
         requestLayout()
     }

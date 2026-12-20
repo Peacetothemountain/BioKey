@@ -3,6 +3,8 @@ package com.android.BioKey.feature.main
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.mutableIntStateOf
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Resources
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,9 +27,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.LocalAutofillHighlightBrush
@@ -38,16 +45,21 @@ import androidx.compose.foundation.text.input.maxLengthReject
 import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -56,6 +68,8 @@ import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -67,11 +81,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -202,6 +218,7 @@ internal class PendingBackup : ViewModel() {
                 password.fill(' ')
             }
             if (saved) {
+                vault.recordBackupSaved()
                 DiagnosticLog.log("Settings backed up")
                 BioKeyMessages.show(app.getString(R.string.backup_saved), Icons.Rounded.CheckCircle)
             } else {
@@ -322,62 +339,48 @@ internal fun rememberBackupActions(): BackupActions {
             // A wrong password's message goes as soon as another is typed.
             onEdited = { error = null }
         )
-        is BackupStep.ConfirmRestore -> KeyboardSafeDialog(
-            onDismissRequest = { step = null },
-            icon = { Icon(Icons.Rounded.Unarchive, contentDescription = null) },
-            title = { PassphraseDialogTitle(stringResource(R.string.backup_confirm_restore_title)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        // Closed first, so a second tap can't restore twice.
-                        step = null
-                        // A restore replaces every lock and setting at once: the owner's to do, with a face or
-                        // fingerprint (the screen lock where none is set up).
-                        val restore: () -> Unit = {
-                        // Off the main thread (restoring sweeps notifications), and in the backup's
-                        // scope, so leaving Settings meanwhile doesn't stop it halfway to its message.
-                        val app = activity.applicationContext
-                        pending.viewModelScope.launch {
-                            // Checked again as it runs: a face or fingerprint change recorded meanwhile refuses it.
-                            if (withContext(Dispatchers.Default) { UnlockAttempts.holding(app) }) {
-                                BioKeyMessages.show(heldRefused(app, UnlockAttempts.heldUntil(app) ?: 0L), Icons.Rounded.ErrorOutline)
-                                return@launch
-                            }
-                            val restored = try {
-                                withContext(Dispatchers.Default) { vault.restoreState(current.state) }
-                                true
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                false
-                            }
-                            if (restored) {
-                                // Let auto-sort go through the restored profiles on the next unlock.
-                                InstalledAppsCache.autoSortedVersion = -1
-                                BioKeyMessages.show(res.getString(R.string.backup_restored), Icons.Rounded.CheckCircle)
-                                // A backup never holds a passphrase: if it turned on "Face or fingerprint
-                                // only" with none set here, the screen lock is the fallback, and the owner is told.
-                                pending.passphraseNotice = withContext(Dispatchers.Default) {
-                                    needsPassphraseNotice(
-                                        biometricOnly = vault.biometricOnlyFlow.value,
-                                        passphraseSet = OwnerPassphrase.isSet(app),
-                                        strongBiometric = SecurityEngine.hasStrongBiometric(app)
-                                    )
-                                }
-                            } else {
-                                BioKeyMessages.show(res.getString(R.string.backup_restore_failed), Icons.Rounded.ErrorOutline)
-                            }
+        is BackupStep.ConfirmRestore -> ConfirmRestoreDialog(
+            state = current.state,
+            vault = vault,
+            onConfirm = { merge ->
+                // Closed first, so a second tap can't restore twice.
+                step = null
+                // A restore replaces or merges locks and settings: the owner's to do, with a face or
+                // fingerprint (the screen lock where none is set up).
+                val restore: () -> Unit = {
+                    val app = activity.applicationContext
+                    pending.viewModelScope.launch {
+                        if (withContext(Dispatchers.Default) { UnlockAttempts.holding(app) }) {
+                            BioKeyMessages.show(heldRefused(app, UnlockAttempts.heldUntil(app) ?: 0L), Icons.Rounded.ErrorOutline)
+                            return@launch
                         }
+                        val restored = try {
+                            withContext(Dispatchers.Default) { vault.restoreState(current.state, merge = merge) }
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
                         }
-                        confirmOwner(activity, res.getString(R.string.backup_confirm_restore_prompt), silencesRecords = true) { restore() }
-                    },
-                    shapes = ButtonDefaults.shapes()
-                ) { Text(stringResource(R.string.backup_restore)) }
+                        if (restored) {
+                            InstalledAppsCache.autoSortedVersion = -1
+                            BioKeyMessages.show(res.getString(R.string.backup_restored), Icons.Rounded.CheckCircle)
+                            pending.passphraseNotice = withContext(Dispatchers.Default) {
+                                needsPassphraseNotice(
+                                    biometricOnly = vault.biometricOnlyFlow.value,
+                                    passphraseSet = OwnerPassphrase.isSet(app),
+                                    strongBiometric = SecurityEngine.hasStrongBiometric(app)
+                                )
+                            }
+                        } else {
+                            BioKeyMessages.show(res.getString(R.string.backup_restore_failed), Icons.Rounded.ErrorOutline)
+                        }
+                    }
+                }
+                confirmOwner(activity, res.getString(R.string.backup_confirm_restore_prompt), silencesRecords = true) { restore() }
             },
-            dismissButton = { TextButton(onClick = { step = null }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.prompt_cancel)) } }
-        ) {
-            Text(stringResource(R.string.backup_confirm_restore_text))
-        }
+            onDismiss = { step = null }
+        )
         null -> Unit
     }
 
@@ -795,6 +798,19 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
         entries.map { entry -> diagnosticLineForDisplay(entry.text, context.packageName) { pkg -> labels[pkg] } }
     }
     var confirmDelete by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedCategoryName by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedCategory = remember(selectedCategoryName) {
+        selectedCategoryName?.let { name -> DiagnosticLog.Category.entries.firstOrNull { it.name == name } }
+    }
+    val filteredIndices = remember(entries, lines, searchQuery, selectedCategory) {
+        val needle = searchQuery.trim().lowercase(Locale.ROOT)
+        entries.indices.filter { i ->
+            val catOk = selectedCategory == null || entries[i].category() == selectedCategory
+            val queryOk = needle.isEmpty() || needle in lines[i].lowercase(Locale.ROOT)
+            catOk && queryOk
+        }
+    }
     val logActivity = LocalActivity.current
     val res = LocalResources.current
     // Deleting it waits during the day's hold after a face or fingerprint change or a reset: shown
@@ -823,6 +839,17 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                         actions = {
                             IconButton(
                                 onClick = {
+                                    val summary = DiagnosticLog.anonymizedSummary(context, ProtectionEngine.mode(context).name.lowercase())
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText(res.getString(R.string.diagnostics_copy_summary), summary))
+                                    BioKeyMessages.show(res.getString(R.string.diagnostics_summary_copied), Icons.Rounded.CheckCircle)
+                                },
+                                shapes = IconButtonDefaults.shapes()
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.diagnostics_copy_summary))
+                            }
+                            IconButton(
+                                onClick = {
                                     // It names locked apps and their unlocks: the owner's to send, not only the screen lock's.
                                     confirmOwner(logActivity, res.getString(R.string.diagnostics_share_prompt), screenLockIfSensorUnusable = true) {
                                         share(context)
@@ -844,6 +871,72 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                         },
                         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
                     )
+                    if (entries.isNotEmpty()) {
+                        TextField(
+                            value = searchQuery,
+                            onValueChange = {
+                                LockStateTracker.onOwnAppInteraction()
+                                searchQuery = it
+                            },
+                            placeholder = { Text(stringResource(R.string.diagnostics_search_hint)) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            trailingIcon = if (searchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { searchQuery = "" }, shapes = IconButtonDefaults.shapes()) {
+                                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.card_clear))
+                                    }
+                                }
+                            } else null,
+                            singleLine = true,
+                            shape = CircleShape,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = GroupInset)
+                                .clip(CircleShape)
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = GroupInset, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            item(key = "cat_all") {
+                                FilterChip(
+                                    selected = selectedCategory == null,
+                                    onClick = { selectedCategoryName = null },
+                                    label = { Text(stringResource(R.string.diagnostics_cat_all)) },
+                                    leadingIcon = if (selectedCategory == null) {
+                                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                                    } else null,
+                                    shapes = FilterChipDefaults.shapes(
+                                        shape = RoundedCornerShape(12.dp),
+                                        selectedShape = CircleShape,
+                                        pressedShape = RoundedCornerShape(16.dp)
+                                    )
+                                )
+                            }
+                            items(DiagnosticLog.Category.entries, key = { it.name }) { cat ->
+                                val chosen = selectedCategory == cat
+                                FilterChip(
+                                    selected = chosen,
+                                    onClick = { selectedCategoryName = if (chosen) null else cat.name },
+                                    label = { Text(stringResource(diagnosticCategoryLabel(cat))) },
+                                    leadingIcon = if (chosen) {
+                                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                                    } else null,
+                                    shapes = FilterChipDefaults.shapes(
+                                        shape = RoundedCornerShape(12.dp),
+                                        selectedShape = CircleShape,
+                                        pressedShape = RoundedCornerShape(16.dp)
+                                    )
+                                )
+                            }
+                        }
+                    }
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(start = GroupInset, end = GroupInset, top = 0.dp, bottom = 24.dp),
@@ -883,11 +976,27 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                                     )
                                 }
                             }
+                        } else if (filteredIndices.isEmpty()) {
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diagnostics_empty),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp)
+                                    )
+                                }
+                            }
                         }
-                        itemsIndexed(entries, key = { i, _ -> keys[i] }) { i, entry ->
+                        itemsIndexed(filteredIndices, key = { _, idx -> keys[idx] }) { pos, idx ->
+                            val entry = entries[idx]
                             // Its time and what happened, read as one, in a segmented expressive card.
                             Surface(
-                                shape = groupShape(i, entries.size),
+                                shape = groupShape(pos, filteredIndices.size),
                                 color = MaterialTheme.colorScheme.surfaceContainer,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -898,7 +1007,7 @@ internal fun DiagnosticLogScreen(onDismiss: () -> Unit) {
                                 ) {
                                     Text(time.format(Date(entry.at)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                     Spacer(Modifier.height(2.dp))
-                                    Text(lines[i], style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
+                                    Text(lines[idx], style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
                                 }
                             }
                         }
@@ -955,6 +1064,136 @@ private fun installedLabel(context: Context, pkg: String): String? = runCatching
     val pm = context.packageManager
     AppText.cleanLabel(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString())
 }.getOrNull()?.takeIf { it.isNotEmpty() }
+
+private fun diagnosticCategoryLabel(category: DiagnosticLog.Category): Int = when (category) {
+    DiagnosticLog.Category.LOCK -> R.string.diagnostics_cat_lock
+    DiagnosticLog.Category.UNLOCK -> R.string.diagnostics_cat_unlock
+    DiagnosticLog.Category.SESSION -> R.string.diagnostics_cat_session
+    DiagnosticLog.Category.SECURITY -> R.string.diagnostics_cat_security
+    DiagnosticLog.Category.ENGINE -> R.string.diagnostics_cat_engine
+}
+
+/**
+ * Confirmation dialog for restoring a backup with live Replace vs. Merge mode switching and a
+ * non-destructive diff preview.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ConfirmRestoreDialog(
+    state: JSONObject,
+    vault: SecurityVault,
+    onConfirm: (merge: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var merge by remember(state) { mutableStateOf(false) }
+    var preview by remember(state) { mutableStateOf<SecurityVault.RestorePreview?>(null) }
+    LaunchedEffect(state, merge) {
+        val installed = InstalledAppsCache.apps.mapTo(HashSet()) { it.packageName }
+        preview = withContext(Dispatchers.Default) {
+            runCatching { vault.planRestore(state, installed, merge) }.getOrNull()
+        }
+    }
+    KeyboardSafeDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.Unarchive, contentDescription = null) },
+        title = { PassphraseDialogTitle(stringResource(R.string.backup_confirm_restore_title)) },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(merge) }, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.backup_restore))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.prompt_cancel))
+            }
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !merge,
+                    onClick = { merge = false },
+                    label = { Text(stringResource(R.string.backup_restore_mode_replace)) },
+                    leadingIcon = if (!merge) {
+                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    } else null,
+                    shapes = FilterChipDefaults.shapes(
+                        shape = RoundedCornerShape(12.dp),
+                        selectedShape = CircleShape,
+                        pressedShape = RoundedCornerShape(16.dp)
+                    )
+                )
+                FilterChip(
+                    selected = merge,
+                    onClick = { merge = true },
+                    label = { Text(stringResource(R.string.backup_restore_mode_merge)) },
+                    leadingIcon = if (merge) {
+                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    } else null,
+                    shapes = FilterChipDefaults.shapes(
+                        shape = RoundedCornerShape(12.dp),
+                        selectedShape = CircleShape,
+                        pressedShape = RoundedCornerShape(16.dp)
+                    )
+                )
+            }
+            Text(
+                text = stringResource(if (merge) R.string.backup_restore_preview_merge else R.string.backup_confirm_restore_text),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            preview?.let { diff ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (diff.isEmpty) {
+                            Text(
+                                text = stringResource(R.string.backup_restore_no_changes),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            if (diff.addedLocks.isNotEmpty()) {
+                                Text(
+                                    text = pluralStringResource(R.plurals.backup_restore_adds_locks, diff.addedLocks.size, diff.addedLocks.size),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (diff.removedLocks.isNotEmpty()) {
+                                Text(
+                                    text = pluralStringResource(R.plurals.backup_restore_removes_locks, diff.removedLocks.size, diff.removedLocks.size),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            if (diff.affectedProfiles > 0) {
+                                Text(
+                                    text = pluralStringResource(R.plurals.backup_restore_profiles_summary, diff.affectedProfiles, diff.affectedProfiles),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (diff.uninstalledInBackup > 0) {
+                            Text(
+                                text = pluralStringResource(R.plurals.backup_restore_uninstalled, diff.uninstalledInBackup, diff.uninstalledInBackup),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 private fun share(context: Context) {
     val report = DiagnosticLog.report(context, ProtectionEngine.mode(context).name.lowercase())

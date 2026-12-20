@@ -708,4 +708,201 @@
     <string name="tile_paused">Paused · tap to resume</string>
     <!-- %1$s: the time a timed pause ends by itself. -->
     <string name="tile_paused_until">Paused until %1$s · tap to resume</string>
+
+    <!-- v2.1: Discreet cover, per-profile auth strength, schedules, hand-off mode, checkup, widget, restore preview, logs, language. -->
+    <string name="settings_discreet_cover_title">Hide app name and icon on lock cover</string>
+    <string name="settings_discreet_cover_on">Lock covers and prompts show a neutral lock instead of the app</string>
+    <string name="settings_discreet_cover_off">Lock covers show the app’s icon and name</string>
+    <string name="lock_cover_discreet_title">App locked</string>
+    <string name="prompt_unlock_discreet">Unlock app</string>
+    <string name="prompt_two_factor_passphrase">Enter your passphrase to finish unlocking</string>
+
+    <string name="change_vault_tampered">BioKey’s saved lock settings didn’t pass their integrity check and fell back to immediate re-lock</string>
+    <string name="change_profile_auth_weakened">Profile unlock requirement weakened: %1$s</string>
+    <string name="change_profile_schedule_changed">Profile schedule changed: %1$s</string>
+    <string name="change_discreet_cover_off">“Hide app name and icon on lock cover” switched off</string>
+
+    <!-- Per-profile authentication strength. -->
+    <string name="profile_auth_title">Unlock requirement</string>
+    <string name="profile_auth_follow_settings">Same as Settings</string>
+    <string name="profile_auth_any">Biometrics or screen lock</string>
+    <string name="profile_auth_any_summary">Allows your phone’s PIN, pattern or password</string>
+    <string name="profile_auth_biometric_only">Face or fingerprint only</string>
+    <string name="profile_auth_biometric_only_summary">Refuses your screen lock; uses your passphrase if set</string>
+    <string name="profile_auth_two_factor">Biometrics + passphrase</string>
+    <string name="profile_auth_two_factor_summary">Requires a face or fingerprint, then your BioKey passphrase</string>
+    <string name="profile_auth_two_factor_needs_passphrase">Set a BioKey passphrase in Settings to require both</string>
+    <string name="unlock_asks_biometric_and_passphrase">your face or fingerprint and passphrase</string>
+
+    <!-- Offline profile schedule. -->
+    <string name="profile_schedule_title">Schedule</string>
+    <string name="profile_schedule_always">Always active</string>
+    <string name="profile_schedule_enable">Use a schedule</string>
+    <string name="profile_schedule_summary">Only lock this profile’s apps during chosen days and hours</string>
+    <string name="profile_schedule_start">Starts</string>
+    <string name="profile_schedule_end">Ends</string>
+    <string name="profile_schedule_days">Days</string>
+    <string name="profile_schedule_weekdays">Weekdays</string>
+    <string name="profile_schedule_weekends">Weekends</string>
+    <string name="profile_schedule_every_day">Every day</string>
+    <string name="profile_schedule_clear">Clear schedule</string>
+    <string name="profile_schedule_inactive_now">Outside schedule</string>
+    <string name="profile_schedule_range">%1$s – %2$s</string>
+    <string name="day_mon_short">M</string>
+    <string name="day_tue_short">T</string>
+    <string name="day_wed_short">W</string>
+    <string name="day_thu_short">T</string>
+    <string name="day_fri_short">F</string>
+    <string name="day_sat_short">S</string>
+    <string name="day_sun_short">S</string>
+    <string name="day_mon">Monday</string>
+    <string name="day_tue">Tuesday</string>
+    <string name="day_wed">Wednesday</string>
+    <string name="day_thu">Thursday</string>
+    <string name="day_fri">Friday</string>
+    <string name="day_sat">Saturday</string>
+    <string name="day_sun">Sunday</string>
+
+    <!-- Profile accent & expanded icons. -->
+    <string name="profile_accent_title">Accent</string>
+    <string name="profile_accent_default">Default</string>
+    <string name="profile_accent_primary">Primary</string>
+    <string name="profile_accent_secondary">Secondary</string>
+    <string name="profile_accent_tertiary">Tertiary</string>
+    <string name="profile_icon_notes">Notes</string>
+    <string name="profile_icon_shopping">Shopping</string>
+    <string name="profile_icon_travel">Travel</string>
+    <string name="profile_icon_cloud">Cloud</string>
+    <string name="profile_icon_games">Games</string>
+    <string name="profile_icon_mail">Mail</string>
+
+    <!-- Hand-off / Guest lockdown mode. -->
+    <string name="handoff_start_all">Start hand-off mode</string>
+    <string name="handoff_end">End hand-off mode</string>
+    <string name="handoff_started">Hand-off mode on</string>
+    <string name="handoff_ended">Hand-off mode ended</string>
+    <string name="handoff_channel_name">Hand-off mode</string>
+    <string name="handoff_channel_description">Shown while hand-off mode locks all other apps</string>
+    <string name="handoff_notification_title">Hand-off mode is on</string>
+    <string name="handoff_notification_text_app">Only %1$s stays open · tap to authenticate and end</string>
+    <string name="handoff_notification_text_all">All other apps are locked · tap to authenticate and end</string>
+    <string name="handoff_card_title">Hand-off mode is on</string>
+    <string name="handoff_card_body_app">Only %1$s opens freely. Every other app locks immediately until you end hand-off mode.</string>
+    <string name="handoff_card_body_all">Every other app locks immediately until you end hand-off mode.</string>
+    <string name="handoff_tile_label">Hand-off mode</string>
+    <string name="handoff_tile_on">Active · tap to end</string>
+    <string name="handoff_tile_off">Keep only this app open</string>
+    <string name="shortcut_handoff_short">Hand-off mode</string>
+    <string name="shortcut_handoff_long">Start hand-off mode</string>
+    <string name="shortcut_lock_profile_short">Lock %1$s</string>
+    <string name="shortcut_lock_profile_long">Re-lock %1$s apps now</string>
+
+    <!-- Work profile / cloned app note. -->
+    <string name="app_options_other_profile_title">Also in another profile</string>
+    <string name="app_options_other_profile_a11y">BioKey locks copies of this app in your personal and work profiles.</string>
+    <string name="app_options_other_profile_compat">Compatibility mode can only see your personal profile, not work-profile copies.</string>
+
+    <!-- Backup restore preview, merge mode & staleness. -->
+    <string name="settings_back_up_last">Last backed up %1$s</string>
+    <string name="settings_back_up_changed">Settings changed since your last backup (%1$s)</string>
+    <string name="backup_restore_mode_replace">Replace</string>
+    <string name="backup_restore_mode_merge">Merge</string>
+    <string name="backup_restore_preview_merge">Keeps your existing locks and profiles, adding what’s in this backup.</string>
+    <plurals name="backup_restore_adds_locks">
+        <item quantity="one">+%1$d app locked</item>
+        <item quantity="other">+%1$d apps locked</item>
+    </plurals>
+    <plurals name="backup_restore_removes_locks">
+        <item quantity="one">−%1$d app unlocked</item>
+        <item quantity="other">−%1$d apps unlocked</item>
+    </plurals>
+    <plurals name="backup_restore_profiles_summary">
+        <item quantity="one">%1$d profile affected</item>
+        <item quantity="other">%1$d profiles affected</item>
+    </plurals>
+    <plurals name="backup_restore_uninstalled">
+        <item quantity="one">%1$d app in this backup isn’t installed on this phone</item>
+        <item quantity="other">%1$d apps in this backup aren’t installed on this phone</item>
+    </plurals>
+    <string name="backup_restore_no_changes">This backup already matches your current locks.</string>
+
+    <!-- Security Checkup sheet in Settings. -->
+    <string name="settings_checkup_title">Security checkup</string>
+    <string name="settings_checkup_summary_all_good">All checks look good</string>
+    <plurals name="settings_checkup_summary_attention">
+        <item quantity="one">%1$d item to review</item>
+        <item quantity="other">%1$d items to review</item>
+    </plurals>
+    <string name="checkup_engine_title">Lock engine</string>
+    <string name="checkup_engine_a11y">Accessibility service running</string>
+    <string name="checkup_engine_compat">Compatibility mode running</string>
+    <string name="checkup_engine_off">Protection isn’t running</string>
+    <string name="checkup_biometric_title">Face or fingerprint only</string>
+    <string name="checkup_biometric_on_passphrase">On with a BioKey passphrase</string>
+    <string name="checkup_biometric_on_no_passphrase">On without a backup passphrase</string>
+    <string name="checkup_biometric_off">Screen lock is also allowed</string>
+    <string name="checkup_settings_lock_title">Android Settings lock</string>
+    <string name="checkup_settings_lock_on">Locked</string>
+    <string name="checkup_settings_lock_off">Not locked (recommended with biometric-only)</string>
+    <string name="checkup_alerts_title">Security alerts</string>
+    <string name="checkup_alerts_on">Notifications and channels enabled</string>
+    <string name="checkup_alerts_off">Notifications or an alert channel is muted</string>
+    <string name="checkup_shortcut_title">Accessibility shortcut</string>
+    <string name="checkup_shortcut_clear">No shortcut can switch BioKey off</string>
+    <string name="checkup_shortcut_warn">Shortcut assigned · can turn BioKey off without a check</string>
+    <string name="checkup_double_lock_title">Android App lock overlap</string>
+    <string name="checkup_double_lock_clear">No double-locked apps noticed</string>
+    <plurals name="checkup_double_lock_count">
+        <item quantity="one">%1$d app is also locked by Android</item>
+        <item quantity="other">%1$d apps are also locked by Android</item>
+    </plurals>
+    <string name="checkup_discreet_title">Discreet lock cover</string>
+    <string name="checkup_discreet_on">App names and icons are hidden on covers</string>
+    <string name="checkup_discreet_off">Covers show each locked app’s icon and name</string>
+    <string name="checkup_backup_title">Encrypted backup</string>
+    <string name="checkup_backup_fresh">Up to date</string>
+    <string name="checkup_backup_stale">Settings changed since your last backup</string>
+    <string name="checkup_backup_never">No backup saved on this phone yet</string>
+    <string name="checkup_fix">Fix</string>
+    <string name="checkup_review">Review</string>
+
+    <!-- Double-lock deduplication card & home quick filters. -->
+    <string name="filter_quick_all">All</string>
+    <string name="filter_quick_locked">Only locked</string>
+    <string name="filter_quick_unlocked">Unlocked now</string>
+    <string name="filter_quick_unassigned">No profile</string>
+    <string name="filter_quick_double_locked">Double-locked</string>
+    <string name="card_double_locked_title">Locked twice with Android</string>
+    <plurals name="card_double_locked_body">
+        <item quantity="one">%1$d app is locked by both BioKey and Android App lock, so it asks twice.</item>
+        <item quantity="other">%1$d apps are locked by both BioKey and Android App lock, so they ask twice.</item>
+    </plurals>
+    <string name="card_double_locked_action">Resolve</string>
+    <string name="double_locked_sheet_title">Locked by both BioKey and Android</string>
+    <string name="double_locked_sheet_subtitle">Remove BioKey’s lock to keep Android’s, or open Android App lock to change it there.</string>
+    <string name="double_locked_keep_android">Use Android’s</string>
+
+    <!-- Structured diagnostic log filters & support summary. -->
+    <string name="diagnostics_search_hint">Filter log…</string>
+    <string name="diagnostics_cat_all">All</string>
+    <string name="diagnostics_cat_lock">Locks</string>
+    <string name="diagnostics_cat_unlock">Unlocks</string>
+    <string name="diagnostics_cat_session">Sessions</string>
+    <string name="diagnostics_cat_security">Security</string>
+    <string name="diagnostics_cat_engine">Engine</string>
+    <string name="diagnostics_copy_summary">Copy summary</string>
+    <string name="diagnostics_summary_copied">Anonymized device summary copied</string>
+
+    <!-- Home-screen widget. -->
+    <string name="widget_description">Live BioKey protection status and one-tap re-lock</string>
+    <string name="widget_status_protected">Protected</string>
+    <string name="widget_status_paused">Paused</string>
+    <string name="widget_status_handoff">Hand-off on</string>
+    <string name="widget_status_off">Off</string>
+    <string name="widget_all_locked">All apps locked</string>
+    <plurals name="widget_unlocked_count">
+        <item quantity="one">%1$d unlocked</item>
+        <item quantity="other">%1$d unlocked</item>
+    </plurals>
+    <string name="widget_relock_now">Re-lock</string>
 </resources>

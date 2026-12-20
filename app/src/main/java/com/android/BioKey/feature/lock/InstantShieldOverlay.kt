@@ -414,6 +414,11 @@ class InstantShieldOverlay(
             cover.bind(service.getString(R.string.brand_name), null, isBioKey = true)
             return
         }
+        val discreet = runCatching { com.android.BioKey.core.security.SecurityVault.getInstance(service).isDiscreetCoverEnabled() }.getOrDefault(false)
+        if (discreet) {
+            cover.bind("", null, isBioKey = false, accent = null, dark = null, discreet = true)
+            return
+        }
         val cached = AppInfoCache.get(target)
         if (cached != null) {
             cover.bind(cached.label, cached.icon, isBioKey = false, accent = cached.accent, dark = cached.dark)

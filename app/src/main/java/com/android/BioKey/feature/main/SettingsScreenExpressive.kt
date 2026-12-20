@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -108,8 +109,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.android.BioKey.BuildConfig
 import com.android.BioKey.R
 import com.android.BioKey.core.data.PasswordManager
+import com.android.BioKey.core.data.ProfileAuthPolicy
 import com.android.BioKey.core.data.openFor
 import com.android.BioKey.core.diagnostics.DiagnosticLog
+import com.android.BioKey.core.security.AlsoLockedByAndroid
 import com.android.BioKey.core.security.NewAppSuggestions
 import com.android.BioKey.core.security.ProtectionAlerts
 import com.android.BioKey.core.security.ProtectionEngine
@@ -200,7 +203,12 @@ fun SettingsScreenExpressive(
     val screenLockUnlocks by UnlockAttempts.screenLockUnlocks.collectAsStateWithLifecycle()
     val biometricOnly by vault.biometricOnlyFlow.collectAsStateWithLifecycle()
     val keyguardCamera by vault.keyguardCameraFlow.collectAsStateWithLifecycle()
+    val discreetCover by vault.discreetCoverFlow.collectAsStateWithLifecycle()
+    val lastBackupAt by vault.lastBackupAtFlow.collectAsStateWithLifecycle()
+    val changedSinceBackup by vault.changedSinceBackupFlow.collectAsStateWithLifecycle()
     val lockedApps by vault.lockedAppsFlow.collectAsStateWithLifecycle()
+    val vaultProfiles by vault.profilesFlow.collectAsStateWithLifecycle()
+    val doubleLocked by AlsoLockedByAndroid.apps.collectAsStateWithLifecycle()
     // Seeded with what's already known (no call into Android on the main thread), then read afresh.
     var strongBiometric by remember { mutableStateOf(SecurityEngine.lastKnownStrongBiometric() ?: biometricOnlyAtOpen(vault)) }
     val newAppOffers by NewAppSuggestions.enabled.collectAsStateWithLifecycle()
@@ -215,6 +223,7 @@ fun SettingsScreenExpressive(
     /** An accessibility shortcut switches BioKey's service off without passing any screen self-protection guards. */
     var shortcutAssigned by remember { mutableStateOf(false) }
     var showRelockSheet by rememberSaveable { mutableStateOf(false) }
+    var showCheckupSheet by rememberSaveable { mutableStateOf(false) }
     /** "Let the camera open over the lock screen" is being switched on: what it lets through, first. */
     var confirmCamera by rememberSaveable { mutableStateOf(false) }
     /** Private space's page can be opened from here (Android 15+, where Settings allows it). */
@@ -285,7 +294,34 @@ fun SettingsScreenExpressive(
     val serviceLabel = stringResource(R.string.accessibility_service_label)
     /** What opens a locked app now ("your face or fingerprint"), derived from state already loaded off-thread. */
     val asksFor = stringResource(UnlockMethods.asksForRes(biometricOnly, passphrase.isSet, strongBiometric))
+    val anyProfileNeedsPassphrase = remember(vaultProfiles) {
+        vaultProfiles.any { it.authPolicy == ProfileAuthPolicy.BIOMETRIC_ONLY || it.authPolicy == ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE }
+    }
+    val passphraseRow = passphrase.row(biometricOnly || anyProfileNeedsPassphrase, strongBiometric)
+    val checkupState = SecurityCheckupState(
+        mode = mode,
+        strongBiometric = strongBiometric,
+        biometricOnly = biometricOnly,
+        passphraseSet = passphrase.isSet,
+        settingsAppLocked = SETTINGS_PACKAGE in lockedApps,
+        alertsAllowed = notifications.allowed,
+        mutedAlertChannel = mutedAlertChannel,
+        shortcutAssigned = shortcutAssigned,
+        doubleLockedCount = doubleLocked.count { it in lockedApps },
+        discreetCover = discreetCover,
+        lastBackupAt = lastBackupAt,
+        changedSinceBackup = changedSinceBackup
+    )
     val appLock = buildList {
+        add(
+            SettingItem(
+                icon = Icons.Rounded.HealthAndSafety,
+                title = stringResource(R.string.settings_checkup_title),
+                subtitle = if (checkupState.attentionCount == 0) stringResource(R.string.settings_checkup_summary_all_good)
+                else pluralStringResource(R.plurals.settings_checkup_summary_attention, checkupState.attentionCount, checkupState.attentionCount),
+                onClick = { showCheckupSheet = true }
+            )
+        )
         add(
             SettingItem(
                 icon = Icons.Rounded.Shield,
@@ -344,7 +380,7 @@ fun SettingsScreenExpressive(
                 }
             ) else null,
             // BioKey's own fallback for "Face or fingerprint only" (PassphraseSetting.kt).
-            passphrase.row(biometricOnly, strongBiometric)?.let { SettingItem(icon = it.icon, title = it.title, subtitle = it.subtitle, onClick = it.onClick, heldUntil = heldUntil) },
+            passphraseRow?.let { SettingItem(icon = it.icon, title = it.title, subtitle = it.subtitle, onClick = it.onClick, heldUntil = heldUntil) },
             // Where face or fingerprint only is on: a switch like any other, locked or not (home's
             // card says why it matters; this says what it does). On, it's said with an Undo, as on home.
             if (biometricOnly && strongBiometric) {
@@ -434,6 +470,18 @@ fun SettingsScreenExpressive(
                 title = stringResource(R.string.settings_relock_title),
                 subtitle = stringResource(R.string.settings_relock_summary, stringResource(defaultTimeout.shortLabelRes)),
                 onClick = { showRelockSheet = true }
+            )
+        )
+        add(
+            SettingItem(
+                icon = Icons.Rounded.VisibilityOff,
+                title = stringResource(R.string.settings_discreet_cover_title),
+                subtitle = stringResource(if (discreetCover) R.string.settings_discreet_cover_on else R.string.settings_discreet_cover_off),
+                checked = discreetCover,
+                onChange = { on ->
+                    if (!on) ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.DISCREET_COVER_OFF)
+                    vault.setDiscreetCoverEnabled(on)
+                }
             )
         )
         add(
@@ -587,12 +635,19 @@ fun SettingsScreenExpressive(
     )
 
     val backupActions = rememberBackupActions()
+    val lastBackupFormatted = remember(lastBackupAt) {
+        if (lastBackupAt > 0L) android.text.format.DateFormat.getMediumDateFormat(context).format(java.util.Date(lastBackupAt)) else null
+    }
     val backup = listOf(
         // Back up and restore as a pair: a file put away, a file taken out.
         SettingItem(
             icon = Icons.Rounded.Archive,
             title = stringResource(R.string.backup_title),
-            subtitle = stringResource(R.string.settings_back_up_summary),
+            subtitle = when {
+                lastBackupFormatted != null && changedSinceBackup -> stringResource(R.string.settings_back_up_changed, lastBackupFormatted)
+                lastBackupFormatted != null -> stringResource(R.string.settings_back_up_last, lastBackupFormatted)
+                else -> stringResource(R.string.settings_back_up_summary)
+            },
             onClick = backupActions.backUp
         ),
         SettingItem(
@@ -795,6 +850,45 @@ fun SettingsScreenExpressive(
     }
 
     if (showLog) DiagnosticLogScreen(onDismiss = { showLog = false })
+    if (showCheckupSheet) {
+        SecurityCheckupSheet(
+            state = checkupState,
+            onFixEngine = {
+                showCheckupSheet = false
+                enableEngine()
+            },
+            onSetPassphrase = {
+                showCheckupSheet = false
+                passphraseRow?.onClick?.invoke()
+            },
+            onLockSettings = {
+                val undo = vault.lockSettingsApp()
+                BioKeyMessages.show(res.getString(R.string.settings_lock_settings_done), Icons.Rounded.Lock, actionLabel = res.getString(R.string.common_undo), onAction = undo)
+            },
+            onFixAlerts = {
+                showCheckupSheet = false
+                if (notifications.allowed) IntentNavigationHelper.openChannelSettings(context, mutedAlertChannel ?: ProtectionAlerts.CHANNEL_ID)
+                else notifications.requestOrOpenSettings()
+            },
+            onFixShortcut = {
+                showCheckupSheet = false
+                IntentNavigationHelper.openAccessibilitySettings(context)
+            },
+            onReviewDoubleLock = {
+                showCheckupSheet = false
+                if (androidAppLock) IntentNavigationHelper.openAppLockSettings(context) else onNavigateBack()
+            },
+            onToggleDiscreet = {
+                Haptics.toggle(view, true)
+                vault.setDiscreetCoverEnabled(true)
+            },
+            onBackupNow = {
+                showCheckupSheet = false
+                backupActions.backUp()
+            },
+            onDismiss = { showCheckupSheet = false }
+        )
+    }
     passphrase.Dialogs()
 
     if (confirmCamera) {

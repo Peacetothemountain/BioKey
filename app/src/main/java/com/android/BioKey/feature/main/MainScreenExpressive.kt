@@ -134,6 +134,7 @@ import com.android.BioKey.R
 import com.android.BioKey.core.data.PasswordManager
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.data.openFor
+import com.android.BioKey.core.security.HandoffMode
 import com.android.BioKey.core.security.LockAllNow
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.ProtectionEngine
@@ -168,6 +169,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal const val FILTER_ALL = "filter:all"
+
+/** Quick filter applied on All apps without leaving the All apps list. */
+internal enum class HomeQuickFilter { ALL, LOCKED, UNLOCKED, UNASSIGNED, DOUBLE_LOCKED }
 
 /** [pickingIn] for picking on All apps, which has no profile id; can’t be one. */
 private const val PICK_ALL = "pick:all"
@@ -314,6 +318,10 @@ fun MainScreenExpressive(
     val twoPane = windowWidth >= TwoPaneMinWidth
     val homeFraction by animateFloatAsState(if (twoPane && showSettings) HomePaneFraction else 1f, label = "home_pane")
     var filter by rememberSaveable { mutableStateOf(FILTER_ALL) }
+    var quickFilterName by rememberSaveable { mutableStateOf(HomeQuickFilter.ALL.name) }
+    val quickFilter = remember(quickFilterName) {
+        HomeQuickFilter.entries.firstOrNull { it.name == quickFilterName } ?: HomeQuickFilter.ALL
+    }
     /** Where the search bar and chips are in the list. */
     val controlsIndex = remember { intArrayOf(-1) }
     /** The page shown chosen again: back to resting on the controls. */
@@ -442,6 +450,11 @@ fun MainScreenExpressive(
     }
     val ordered = remember(installedApps, lockedAtLoad, lastUsed) { AppOrder.order(installedApps, ::wasLocked, lastUsed) }
 
+    val handoffState by HandoffMode.state.collectAsStateWithLifecycle()
+    val doubleLockedCount = remember(installedApps, lockedApps, lockedByAndroid) {
+        installedApps.count { isLocked(it.packageName) && it.packageName in lockedByAndroid }
+    }
+
     val matching = remember(ordered, searchQuery, filter, profiles) {
         val needle = searchQuery.trim().lowercase(java.util.Locale.ROOT)
         ordered.filter { app ->
@@ -525,6 +538,25 @@ fun MainScreenExpressive(
     val unlockedNowApps = remember(unlockedNow, installedApps, lockedApps, profiles) {
         if (unlockedNow.isEmpty()) emptyList()
         else installedApps.filter { isLocked(it.packageName) && isUnlockedNow(it.packageName) }
+    }
+    val activeQuickFilter = when {
+        currentProfile != null -> HomeQuickFilter.ALL
+        quickFilter == HomeQuickFilter.UNLOCKED && unlockedNowApps.isEmpty() -> HomeQuickFilter.ALL
+        quickFilter == HomeQuickFilter.DOUBLE_LOCKED && doubleLockedCount == 0 -> HomeQuickFilter.ALL
+        else -> quickFilter
+    }
+    val quickFilteredMatching = remember(matching, activeQuickFilter, lockedApps, unlockedNow, profiles, lockedByAndroid) {
+        when (activeQuickFilter) {
+            HomeQuickFilter.ALL -> matching
+            HomeQuickFilter.LOCKED -> matching.filter { isLocked(it.packageName) }
+            HomeQuickFilter.UNLOCKED -> matching.filter { isLocked(it.packageName) && isUnlockedNow(it.packageName) }
+            HomeQuickFilter.UNASSIGNED -> matching.filter { profileOf(it.packageName) == null }
+            HomeQuickFilter.DOUBLE_LOCKED -> matching.filter { isLocked(it.packageName) && it.packageName in lockedByAndroid }
+        }
+    }
+    val (lockedShownFinal, unlockedShownFinal) = remember(quickFilteredMatching, activeQuickFilter, lockedShown, unlockedShown) {
+        if (activeQuickFilter == HomeQuickFilter.ALL) lockedShown to unlockedShown
+        else quickFilteredMatching.partition { wasLocked(it.packageName) }
     }
 
     // What happened while the owner was away: failed unlocks, and protection switched off.
@@ -973,7 +1005,14 @@ fun MainScreenExpressive(
                     onChooseUnlocked = { overlays.showUnlocked = true },
                     onLockAll = { lockAllNow(includeOwnApp = false) },
                     screenLockMissing = screenLockMissing,
-                    offer = offer
+                    offer = offer,
+                    handoffState = handoffState,
+                    onEndHandoff = {
+                        HandoffMode.exit(context)
+                        BioKeyMessages.show(res.getString(R.string.handoff_ended), Icons.Rounded.LockOpen)
+                    },
+                    doubleLockedCount = doubleLockedCount,
+                    onResolveDoubleLocked = { overlays.showDoubleLocked = true }
                 )
 
                 val controls: @Composable () -> Unit = {
@@ -1108,8 +1147,38 @@ fun MainScreenExpressive(
                             },
                             onEdit = { overlays.showEditProfile = true },
                             onRelock = { overlays.showRelock = true },
-                            onAddApps = { overlays.showAddApps = true }
+                            onAddApps = { overlays.showAddApps = true },
+                            onAuthPolicy = { overlays.showProfileAuth = true },
+                            onSchedule = { overlays.showProfileSchedule = true }
                         )
+                    }
+                } else if (!isLoadingApps && lockedCount > 0) {
+                    val quickOptions = buildList {
+                        add(HomeQuickFilter.ALL to R.string.filter_quick_all)
+                        add(HomeQuickFilter.LOCKED to R.string.filter_quick_locked)
+                        if (unlockedNowApps.isNotEmpty()) add(HomeQuickFilter.UNLOCKED to R.string.filter_quick_unlocked)
+                        add(HomeQuickFilter.UNASSIGNED to R.string.filter_quick_unassigned)
+                        if (doubleLockedCount > 0) add(HomeQuickFilter.DOUBLE_LOCKED to R.string.filter_quick_double_locked)
+                    }
+                    item(key = "quick_filters", contentType = "quick_filters") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = GroupInset, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(quickOptions, key = { it.first.name }) { (option, labelRes) ->
+                                val selected = activeQuickFilter == option
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { quickFilterName = option.name },
+                                    label = { Text(stringResource(labelRes)) },
+                                    shapes = FilterChipDefaults.shapes(
+                                        shape = RoundedCornerShape(12.dp),
+                                        selectedShape = CircleShape,
+                                        pressedShape = RoundedCornerShape(16.dp)
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1153,7 +1222,7 @@ fun MainScreenExpressive(
                         appGroup(matching, showProfile = false, pickableIn = currentProfile)
                     }
                     else -> {
-                        if (lockedShown.isNotEmpty()) {
+                        if (lockedShownFinal.isNotEmpty()) {
                             item(key = "h_locked", contentType = CONTENT_HEADER) {
                                 // How they re-lock, said once, only while something actually locks them.
                                 val relock = when {
@@ -1164,7 +1233,7 @@ fun MainScreenExpressive(
                                 SectionHeader(
                                     // Counted as they are now: a lock just taken off is off the count at once,
                                     // though its row waits for its message to go before it moves.
-                                    stringResource(R.string.home_section_locked) + "$SEPARATOR${lockedShown.count { isLocked(it.packageName) }}$relock",
+                                    stringResource(R.string.home_section_locked) + "$SEPARATOR${lockedShownFinal.count { isLocked(it.packageName) }}$relock",
                                     modifier = if (animateItems) Modifier.animateItem() else Modifier,
                                     // Right under the chips, as the other sections are under what's above them.
                                     top = SectionHeaderTopAfterChips,
@@ -1176,18 +1245,27 @@ fun MainScreenExpressive(
                                     }
                                 )
                             }
-                            appGroup(lockedShown, showProfile = true, pickToSwitchOff = true)
+                            appGroup(lockedShownFinal, showProfile = true, pickToSwitchOff = true)
                         }
-                        if (unlockedShown.isNotEmpty()) {
+                        if (unlockedShownFinal.isNotEmpty()) {
                             item(key = "h_unlocked", contentType = CONTENT_HEADER) {
                                 SectionHeader(
-                                    stringResource(if (lockedShown.isEmpty()) R.string.home_choose_apps else R.string.common_not_locked),
+                                    stringResource(if (lockedShownFinal.isEmpty()) R.string.home_choose_apps else R.string.common_not_locked),
                                     modifier = if (animateItems) Modifier.animateItem() else Modifier,
-                                    top = if (lockedShown.isEmpty()) SectionHeaderTopAfterChips else SectionHeaderTop
+                                    top = if (lockedShownFinal.isEmpty()) SectionHeaderTopAfterChips else SectionHeaderTop
                                 )
                             }
                             // With their profile: one that's off is why they aren't locked.
-                            appGroup(unlockedShown, showProfile = true, pickToSwitchOff = true)
+                            appGroup(unlockedShownFinal, showProfile = true, pickToSwitchOff = true)
+                        }
+                        if (lockedShownFinal.isEmpty() && unlockedShownFinal.isEmpty()) {
+                            item(key = "quick_empty") {
+                                EmptyState(
+                                    text = stringResource(R.string.home_no_apps),
+                                    actionLabel = null,
+                                    onAction = {}
+                                )
+                            }
                         }
                     }
                 }
@@ -1201,7 +1279,7 @@ fun MainScreenExpressive(
             // on All apps, switching their locks off. Skipped entirely when not picking; O(1) lookup via HashSet.
             val pageApps = if (!picking) emptyList()
                 else if (currentProfile != null) matching.map { it.packageName }
-                else (lockedShown + unlockedShown).mapNotNull { app -> app.packageName.takeIf(::canSwitchOff) }
+                else (lockedShownFinal + unlockedShownFinal).mapNotNull { app -> app.packageName.takeIf(::canSwitchOff) }
             val pageAppSet = if (pageApps.isEmpty()) emptySet() else pageApps.toHashSet()
             val pickedHere = if (pageAppSet.isEmpty()) 0 else picked.count { it in pageAppSet }
             // Compose 1.13 CapturedAnimatedVisibility keeps the last selected count during exit

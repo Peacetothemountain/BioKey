@@ -44,6 +44,7 @@ import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.security.BiometricEnrollment
 import com.android.BioKey.core.security.AlsoLockedByAndroid
+import com.android.BioKey.core.security.HandoffMode
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.NewAppSuggestions
 import com.android.BioKey.core.security.OwnerPassphrase
@@ -133,8 +134,9 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             pauseRequested = isPauseRequest(intent)
             searchRequest = intent?.getStringExtra(EXTRA_SEARCH)?.let { com.android.BioKey.core.data.AppText.cleanLabel(it, 80) }?.takeIf { it.isNotEmpty() }
-            // As in onNewIntent: the sheet follows a fresh check unless BioKey is already open and unlocked.
-            if (pauseRequested && !LockStateTracker.hasActiveOwnerSession()) LockStateTracker.lockOwnApp()
+            // As in onNewIntent: pause or ending hand-off follows a fresh check unless BioKey is already open and unlocked.
+            val requiresFreshCheck = pauseRequested || intent?.action == HandoffMode.ACTION_END_HANDOFF
+            if (requiresFreshCheck && !LockStateTracker.hasActiveOwnerSession()) LockStateTracker.lockOwnApp()
         }
         WindowProtection.countAccessibilityInteractions(window.decorView)
 
@@ -236,9 +238,10 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val requestedNow = isPauseRequest(intent)
+        val endHandoffNow = intent.action == HandoffMode.ACTION_END_HANDOFF
         pauseRequested = pauseRequested || requestedNow
         searchRequest = intent.getStringExtra(EXTRA_SEARCH)?.let { com.android.BioKey.core.data.AppText.cleanLabel(it, 80) }?.takeIf { it.isNotEmpty() }
-        if (requestedNow && !LockStateTracker.hasActiveOwnerSession()) {
+        if ((requestedNow || endHandoffNow) && !LockStateTracker.hasActiveOwnerSession()) {
             LockStateTracker.lockOwnApp()
             isAuthenticated = false
         }

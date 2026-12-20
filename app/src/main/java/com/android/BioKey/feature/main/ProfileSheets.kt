@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,20 +35,30 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhonelinkLock
 import androidx.compose.material.icons.rounded.Photo
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.ScreenLockPortrait
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.ShoppingBag
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Work
@@ -56,10 +67,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
@@ -74,6 +89,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,9 +126,13 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import com.android.BioKey.R
 import com.android.BioKey.core.data.LockTimeoutMode
+import com.android.BioKey.core.data.ProfileAccent
+import com.android.BioKey.core.data.ProfileAuthPolicy
+import com.android.BioKey.core.data.ProfileSchedule
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.OwnerPassphrase
+import com.android.BioKey.core.security.ProtectionEngine
 import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.core.security.UnlockMethods
@@ -153,7 +173,13 @@ internal val PROFILE_ICONS: List<ProfileIcon> by lazy {
         ProfileIcon("health", Icons.Rounded.Favorite, R.string.profile_icon_heart),
         ProfileIcon("lock", Icons.Rounded.Lock, R.string.profile_icon_lock),
         // A new profile's: a plain folder of apps, saying nothing about them.
-        ProfileIcon("folder", Icons.Rounded.Folder, R.string.profile_icon_folder)
+        ProfileIcon("folder", Icons.Rounded.Folder, R.string.profile_icon_folder),
+        ProfileIcon("notes", Icons.Rounded.Description, R.string.profile_icon_notes),
+        ProfileIcon("shopping", Icons.Rounded.ShoppingBag, R.string.profile_icon_shopping),
+        ProfileIcon("travel", Icons.Rounded.Flight, R.string.profile_icon_travel),
+        ProfileIcon("cloud", Icons.Rounded.Cloud, R.string.profile_icon_cloud),
+        ProfileIcon("games", Icons.Rounded.SportsEsports, R.string.profile_icon_games),
+        ProfileIcon("mail", Icons.Rounded.Email, R.string.profile_icon_mail)
     )
 }
 
@@ -204,17 +230,39 @@ private val LockTimeoutMode.explanation: Int?
     }
 
 @Composable
-internal fun ProfileBadge(iconKey: String, size: Dp = 48.dp, active: Boolean = true, onContainer: Boolean = false) {
+internal fun ProfileBadge(
+    iconKey: String,
+    size: Dp = 48.dp,
+    active: Boolean = true,
+    onContainer: Boolean = false,
+    accent: ProfileAccent = ProfileAccent.DEFAULT
+) {
     val colors = MaterialTheme.colorScheme
     val container = when {
         !active -> colors.surfaceContainerHighest
-        onContainer -> colors.primary
-        else -> colors.primaryContainer
+        onContainer -> when (accent) {
+            ProfileAccent.DEFAULT, ProfileAccent.PRIMARY -> colors.primary
+            ProfileAccent.SECONDARY -> colors.secondary
+            ProfileAccent.TERTIARY -> colors.tertiary
+        }
+        else -> when (accent) {
+            ProfileAccent.DEFAULT, ProfileAccent.PRIMARY -> colors.primaryContainer
+            ProfileAccent.SECONDARY -> colors.secondaryContainer
+            ProfileAccent.TERTIARY -> colors.tertiaryContainer
+        }
     }
     val tint = when {
         !active -> colors.onSurfaceVariant
-        onContainer -> colors.onPrimary
-        else -> colors.onPrimaryContainer
+        onContainer -> when (accent) {
+            ProfileAccent.DEFAULT, ProfileAccent.PRIMARY -> colors.onPrimary
+            ProfileAccent.SECONDARY -> colors.onSecondary
+            ProfileAccent.TERTIARY -> colors.onTertiary
+        }
+        else -> when (accent) {
+            ProfileAccent.DEFAULT, ProfileAccent.PRIMARY -> colors.onPrimaryContainer
+            ProfileAccent.SECONDARY -> colors.onSecondaryContainer
+            ProfileAccent.TERTIARY -> colors.onTertiaryContainer
+        }
     }
     Surface(
         shape = if (active && onContainer) RoundedCornerShape(18.dp) else CircleShape,
@@ -320,29 +368,43 @@ internal fun DestructiveTextButton(
 
 /**
  * Whether the profile dialog's Save (Create) can be pressed: a name that isn't blank and, for an
- * [existing] profile, something changed (its name, once trimmed, or its icon).
+ * [existing] profile, something changed (its name, once trimmed, its icon, or its accent).
  */
-internal fun profileDetailsCanSave(existing: SecurityProfile?, name: String, iconKey: String): Boolean {
+internal fun profileDetailsCanSave(
+    existing: SecurityProfile?,
+    name: String,
+    iconKey: String,
+    accent: ProfileAccent = existing?.accent ?: ProfileAccent.DEFAULT
+): Boolean {
     val trimmed = name.trim()
     if (trimmed.isEmpty()) return false
-    return existing == null || trimmed != existing.name || iconKey != existing.iconKey
+    return existing == null || trimmed != existing.name || iconKey != existing.iconKey || accent != existing.accent
 }
 
-/** Create a profile, or rename / re-icon / delete an existing one. */
+/** Create a profile, or rename / re-icon / re-accent / delete an existing one. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ProfileDetailsDialog(
     existing: SecurityProfile?,
     onDismiss: () -> Unit,
     onSave: (name: String, iconKey: String) -> Unit,
-    onDelete: (() -> Unit)?
+    onDelete: (() -> Unit)?,
+    onAccentSave: ((ProfileAccent) -> Unit)? = null
 ) {
     var name by rememberSaveable { mutableStateOf(existing?.name.orEmpty()) }
     var iconKey by rememberSaveable { mutableStateOf(existing?.iconKey ?: NEW_PROFILE_ICON) }
+    var accentName by rememberSaveable { mutableStateOf((existing?.accent ?: ProfileAccent.DEFAULT).name) }
+    val accent = remember(accentName) { ProfileAccent.fromName(accentName) }
     var confirmDelete by remember { mutableStateOf(false) }
     val nameFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val canSave = profileDetailsCanSave(existing, name, iconKey)
+    val canSave = profileDetailsCanSave(existing, name, iconKey, accent)
+
+    fun saveNow() {
+        if (!canSave) return
+        onAccentSave?.invoke(accent)
+        onSave(name.trim(), iconKey)
+    }
 
     // A new profile starts with the cursor in its name, the keyboard up; an existing one opens as
     // it is, its icon as likely to be what's changed as its name.
@@ -372,7 +434,7 @@ internal fun ProfileDetailsDialog(
         icon = { Icon(profileIcon(iconKey), contentDescription = null) },
         title = { PassphraseDialogTitle(stringResource(if (existing == null) R.string.profile_new else R.string.profile_edit)) },
         confirmButton = {
-            TextButton(onClick = { if (canSave) onSave(name.trim(), iconKey) }, enabled = canSave, shapes = ButtonDefaults.shapes()) {
+            TextButton(onClick = ::saveNow, enabled = canSave, shapes = ButtonDefaults.shapes()) {
                 Text(stringResource(if (existing == null) R.string.profile_create else R.string.profile_save))
             }
         },
@@ -410,7 +472,7 @@ internal fun ProfileDetailsDialog(
             shape = MaterialTheme.shapes.large,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Done),
             // Done saves where Save would; otherwise it only puts the keyboard away.
-            keyboardActions = KeyboardActions(onDone = { if (canSave) onSave(name.trim(), iconKey) else keyboard?.hide() }),
+            keyboardActions = KeyboardActions(onDone = { if (canSave) saveNow() else keyboard?.hide() }),
             modifier = Modifier
                 .fillMaxWidth()
                 .focusRequester(nameFocus)
@@ -419,8 +481,7 @@ internal fun ProfileDetailsDialog(
         DialogGap(DialogSpacing.Part)
         Text(stringResource(R.string.profile_icon), style = MaterialTheme.typography.labelLargeEmphasized, color = MaterialTheme.colorScheme.onSurfaceVariant)
         DialogGap(DialogSpacing.Label)
-        // Three even rows of three, centred: the same space on either side however wide the dialog.
-        // (Rows of their own, not a flowing row: three 48-dp choices always fit a dialog's width.)
+        // Even rows of three, centred: the same space on either side however wide the dialog.
         val iconRows = remember { PROFILE_ICONS.chunked(3) }
         Column(
             modifier = Modifier.fillMaxWidth().selectableGroup(),
@@ -452,6 +513,37 @@ internal fun ProfileDetailsDialog(
                         }
                     }
                 }
+            }
+        }
+        DialogGap(DialogSpacing.Part)
+        Text(stringResource(R.string.profile_accent_title), style = MaterialTheme.typography.labelLargeEmphasized, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        DialogGap(DialogSpacing.Label)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            ProfileAccent.entries.forEach { option ->
+                val chosen = option == accent
+                val labelRes = when (option) {
+                    ProfileAccent.DEFAULT -> R.string.profile_accent_default
+                    ProfileAccent.PRIMARY -> R.string.profile_accent_primary
+                    ProfileAccent.SECONDARY -> R.string.profile_accent_secondary
+                    ProfileAccent.TERTIARY -> R.string.profile_accent_tertiary
+                }
+                FilterChip(
+                    selected = chosen,
+                    onClick = { accentName = option.name },
+                    label = { Text(stringResource(labelRes)) },
+                    leadingIcon = if (chosen) {
+                        { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    } else null,
+                    shapes = FilterChipDefaults.shapes(
+                        shape = RoundedCornerShape(12.dp),
+                        selectedShape = CircleShape,
+                        pressedShape = RoundedCornerShape(16.dp)
+                    )
+                )
             }
         }
     }
@@ -511,6 +603,324 @@ internal fun RelockSheet(
     }
 }
 
+/** Per-profile authentication strength picker (Follow Settings / Any / Biometric-only / 2FA). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ProfileAuthSheet(
+    profileName: String,
+    current: ProfileAuthPolicy?,
+    passphraseSet: Boolean,
+    onSelect: (ProfileAuthPolicy?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    BioKeySheet(onDismissRequest = onDismiss, sheetState = rememberExpandedSheetState()) {
+        ProtectDialogWindow()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .rejectObscuredTouches()
+                .padding(bottom = 28.dp)
+        ) {
+            SheetTitle(
+                title = stringResource(R.string.profile_auth_title),
+                subtitle = profileName
+            )
+            Spacer(Modifier.height(12.dp))
+            val options: List<ProfileAuthPolicy?> = listOf(
+                null,
+                ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL,
+                ProfileAuthPolicy.BIOMETRIC_ONLY,
+                ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE
+            )
+            Group(count = options.size, modifier = Modifier.selectableGroup()) { i ->
+                val option = options[i]
+                val chosen = option == current
+                val (titleRes, subtitleRes, icon) = when (option) {
+                    null -> Triple(R.string.profile_auth_follow_settings, null, Icons.Rounded.Settings)
+                    ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> Triple(R.string.profile_auth_any, R.string.profile_auth_any_summary, Icons.Rounded.LockOpen)
+                    ProfileAuthPolicy.BIOMETRIC_ONLY -> Triple(R.string.profile_auth_biometric_only, R.string.profile_auth_biometric_only_summary, Icons.Rounded.Fingerprint)
+                    ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE -> Triple(
+                        R.string.profile_auth_two_factor,
+                        if (passphraseSet) R.string.profile_auth_two_factor_summary else R.string.profile_auth_two_factor_needs_passphrase,
+                        Icons.Rounded.Key
+                    )
+                }
+                GroupRow(
+                    index = i,
+                    count = options.size,
+                    title = stringResource(titleRes),
+                    subtitle = subtitleRes?.let { stringResource(it) },
+                    icon = icon,
+                    iconTint = if (chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                    iconContainer = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+                    selected = chosen,
+                    onClick = { onSelect(option) }
+                ) {
+                    RadioButton(selected = chosen, onClick = null)
+                }
+            }
+        }
+    }
+}
+
+/** Offline profile schedule picker (active days and start/end clock window). */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ProfileScheduleSheet(
+    profileName: String,
+    current: ProfileSchedule?,
+    onSave: (ProfileSchedule?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var enabled by rememberSaveable { mutableStateOf(current?.enabled == true) }
+    var startMinute by rememberSaveable { mutableIntStateOf(current?.startMinute ?: (9 * 60)) }
+    var endMinute by rememberSaveable { mutableIntStateOf(current?.endMinute ?: (17 * 60)) }
+    var daysMask by rememberSaveable { mutableIntStateOf(current?.daysMask ?: ProfileSchedule.WEEKDAYS) }
+
+    fun adjustMinute(minute: Int, delta: Int): Int {
+        val total = 24 * 60
+        return ((minute + delta) % total + total) % total
+    }
+
+    BioKeySheet(onDismissRequest = onDismiss, sheetState = rememberExpandedSheetState()) {
+        ProtectDialogWindow()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .rejectObscuredTouches()
+                .padding(bottom = 28.dp)
+        ) {
+            SheetTitle(
+                title = stringResource(R.string.profile_schedule_title),
+                subtitle = "$profileName · ${stringResource(R.string.profile_schedule_summary)}"
+            )
+            Spacer(Modifier.height(12.dp))
+            Group(count = 1) {
+                GroupRow(
+                    index = 0,
+                    count = 1,
+                    title = stringResource(R.string.profile_schedule_enable),
+                    subtitle = if (enabled) formatScheduleSummary(context, ProfileSchedule(true, startMinute, endMinute, daysMask))
+                    else stringResource(R.string.profile_schedule_always),
+                    icon = Icons.Rounded.Schedule,
+                    interaction = Modifier.toggleable(value = enabled, role = Role.Switch) { enabled = it }
+                ) {
+                    BioKeySwitch(checked = enabled, onCheckedChange = null)
+                }
+            }
+            if (enabled) {
+                Spacer(Modifier.height(16.dp))
+                SectionHeader(stringResource(R.string.profile_schedule_days))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GroupInset),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = daysMask == ProfileSchedule.WEEKDAYS,
+                        onClick = { daysMask = ProfileSchedule.WEEKDAYS },
+                        label = { Text(stringResource(R.string.profile_schedule_weekdays)) },
+                        shapes = FilterChipDefaults.shapes(shape = RoundedCornerShape(12.dp), selectedShape = CircleShape)
+                    )
+                    FilterChip(
+                        selected = daysMask == ProfileSchedule.WEEKENDS,
+                        onClick = { daysMask = ProfileSchedule.WEEKENDS },
+                        label = { Text(stringResource(R.string.profile_schedule_weekends)) },
+                        shapes = FilterChipDefaults.shapes(shape = RoundedCornerShape(12.dp), selectedShape = CircleShape)
+                    )
+                    FilterChip(
+                        selected = daysMask == ProfileSchedule.ALL_DAYS,
+                        onClick = { daysMask = ProfileSchedule.ALL_DAYS },
+                        label = { Text(stringResource(R.string.profile_schedule_every_day)) },
+                        shapes = FilterChipDefaults.shapes(shape = RoundedCornerShape(12.dp), selectedShape = CircleShape)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                val dayShorts = listOf(
+                    R.string.day_mon_short to R.string.day_mon,
+                    R.string.day_tue_short to R.string.day_tue,
+                    R.string.day_wed_short to R.string.day_wed,
+                    R.string.day_thu_short to R.string.day_thu,
+                    R.string.day_fri_short to R.string.day_fri,
+                    R.string.day_sat_short to R.string.day_sat,
+                    R.string.day_sun_short to R.string.day_sun
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GroupInset),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    dayShorts.forEachIndexed { dayIndex, (shortRes, fullRes) ->
+                        val bit = 1 shl dayIndex
+                        val selected = (daysMask and bit) != 0
+                        val fullName = stringResource(fullRes)
+                        Surface(
+                            shape = CircleShape,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .toggleable(value = selected, role = Role.Checkbox) { checked ->
+                                    val next = if (checked) daysMask or bit else daysMask and bit.inv()
+                                    if (next != 0) daysMask = next
+                                }
+                                .semantics { contentDescription = fullName }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    stringResource(shortRes),
+                                    style = MaterialTheme.typography.labelLargeEmphasized,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Group(count = 2) { idx ->
+                    val isStart = idx == 0
+                    val value = if (isStart) startMinute else endMinute
+                    GroupRow(
+                        index = idx,
+                        count = 2,
+                        title = stringResource(if (isStart) R.string.profile_schedule_start else R.string.profile_schedule_end),
+                        subtitle = formatClockMinute(context, value),
+                        icon = Icons.Rounded.Timer
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(
+                                onClick = {
+                                    if (isStart) startMinute = adjustMinute(startMinute, -30)
+                                    else endMinute = adjustMinute(endMinute, -30)
+                                },
+                                shapes = IconButtonDefaults.shapes()
+                            ) {
+                                Icon(Icons.Rounded.Remove, contentDescription = null)
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (isStart) startMinute = adjustMinute(startMinute, 30)
+                                    else endMinute = adjustMinute(endMinute, 30)
+                                },
+                                shapes = IconButtonDefaults.shapes()
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null)
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = GroupInset),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (current != null && current.enabled) {
+                    OutlinedButton(
+                        onClick = { onSave(null) },
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(stringResource(R.string.profile_schedule_clear))
+                    }
+                }
+                Button(
+                    onClick = {
+                        onSave(if (enabled) ProfileSchedule(true, startMinute, endMinute, daysMask) else null)
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(stringResource(R.string.profile_save))
+                }
+            }
+        }
+    }
+}
+
+/** Formats a minute-of-day (0..1439) in the device's 12/24-hour clock format. */
+internal fun formatClockMinute(context: android.content.Context, minuteOfDay: Int): String {
+    val cal = java.util.Calendar.getInstance().apply {
+        set(java.util.Calendar.HOUR_OF_DAY, (minuteOfDay / 60).coerceIn(0, 23))
+        set(java.util.Calendar.MINUTE, (minuteOfDay % 60).coerceIn(0, 59))
+        set(java.util.Calendar.SECOND, 0)
+        set(java.util.Calendar.MILLISECOND, 0)
+    }
+    return android.text.format.DateFormat.getTimeFormat(context).format(cal.time)
+}
+
+internal fun formatScheduleSummary(context: android.content.Context, schedule: ProfileSchedule): String =
+    context.getString(R.string.profile_schedule_range, formatClockMinute(context, schedule.startMinute), formatClockMinute(context, schedule.endMinute))
+
+/** Sheet listing apps locked by both BioKey and Android's built-in App lock, with one-tap resolution. */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun DoubleLockedAppsSheet(
+    apps: List<AppItem>,
+    onKeepAndroidOnly: (AppItem) -> Unit,
+    onOpenAndroidAppLock: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    BioKeySheet(onDismissRequest = onDismiss, sheetState = rememberExpandedSheetState()) {
+        ProtectDialogWindow()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .rejectObscuredTouches()
+                .padding(bottom = 28.dp)
+        ) {
+            SheetTitle(
+                title = stringResource(R.string.double_locked_sheet_title),
+                subtitle = stringResource(R.string.double_locked_sheet_subtitle)
+            )
+            Spacer(Modifier.height(12.dp))
+            Group(count = apps.size) { i ->
+                val app = apps[i]
+                GroupRow(
+                    index = i,
+                    count = apps.size,
+                    title = app.label,
+                    subtitle = stringResource(R.string.home_row_also_locked_by_android),
+                    leading = { AppIcon(app) }
+                ) {
+                    FilledTonalButton(
+                        onClick = { onKeepAndroidOnly(app) },
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(stringResource(R.string.double_locked_keep_android))
+                    }
+                }
+            }
+            if (onOpenAndroidAppLock != null) {
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenAndroidAppLock()
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GroupInset)
+                ) {
+                    Icon(Icons.Rounded.PhonelinkLock, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.settings_android_app_lock_title))
+                }
+            }
+        }
+    }
+}
+
 /** A re-lock choice's icon: at once, after a while, with the screen, or as Settings has it (null). */
 internal fun relockIcon(mode: LockTimeoutMode?): ImageVector = when (mode) {
     null -> Icons.Rounded.Settings
@@ -554,15 +964,22 @@ internal fun AppOptionsSheet(
     val context = LocalContext.current
     val res = LocalResources.current
     // How a locked app opens, seeded from cached state (zero IPC on sheet open) and refreshed off-thread.
-    val initialOpensWith = remember(context, res) {
+    val initialOpensWith = remember(context, res, currentProfile?.authPolicy) {
         val only = runCatching { SecurityVault.getInstance(context).isBiometricOnly() }.getOrDefault(false)
-        val passphrase = only && OwnerPassphrase.isSetFlow.value
+        val passphrase = OwnerPassphrase.isSetFlow.value
         val strong = SecurityEngine.lastKnownStrongBiometric() ?: false
-        res.getString(R.string.explain_opens, res.getString(UnlockMethods.asksForRes(only, passphrase, strong)))
+        res.getString(R.string.explain_opens, res.getString(UnlockMethods.asksForRes(only, passphrase, strong, currentProfile?.authPolicy)))
     }
-    var opensWith by remember(context, res) { mutableStateOf(initialOpensWith) }
-    LaunchedEffect(context) {
-        opensWith = withContext(Dispatchers.IO) { LockExplainer.opensWith(context) }
+    var opensWith by remember(context, res, currentProfile?.authPolicy) { mutableStateOf(initialOpensWith) }
+    var compatMode by remember { mutableStateOf(false) }
+    LaunchedEffect(context, currentProfile?.authPolicy) {
+        opensWith = withContext(Dispatchers.IO) {
+            val only = runCatching { SecurityVault.getInstance(context).isBiometricOnly() }.getOrDefault(false)
+            val passphrase = OwnerPassphrase.isSet(context)
+            val strong = SecurityEngine.hasStrongBiometric(context)
+            compatMode = ProtectionEngine.mode(context) == ProtectionEngine.Mode.COMPATIBILITY
+            res.getString(R.string.explain_opens, res.getString(UnlockMethods.asksForRes(only, passphrase, strong, currentProfile?.authPolicy)))
+        }
     }
     BioKeySheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         ProtectDialogWindow()
@@ -684,6 +1101,29 @@ internal fun AppOptionsSheet(
                             }
                         }
                     }
+                    if (app.inOtherProfile) {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = GroupInset)
+                        ) {
+                            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                                Text(
+                                    stringResource(R.string.app_options_other_profile_title),
+                                    style = MaterialTheme.typography.titleSmallEmphasized
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    stringResource(if (compatMode) R.string.app_options_other_profile_compat else R.string.app_options_other_profile_a11y),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                     if (!isHomeScreen || currentProfile != null) SectionHeader(stringResource(R.string.profile_section))
                 }
                 // One control for the app's profile: "No profile" is how it leaves one.
@@ -781,6 +1221,7 @@ private fun LazyListScope.profileChoices(
                         title = profile.name,
                         subtitle = profileSubtitle(profile, defaultTimeout),
                         iconKey = profile.iconKey,
+                        accent = profile.accent,
                         selected = currentProfile?.id == profile.id,
                         onClick = { onMoveToProfile(profile.id) }
                     )
@@ -810,14 +1251,23 @@ private fun LazyListScope.profileChoices(
 }
 
 @Composable
-private fun ProfileChoiceRow(index: Int, count: Int, title: String, subtitle: String?, iconKey: String, selected: Boolean, onClick: () -> Unit) {
+private fun ProfileChoiceRow(
+    index: Int,
+    count: Int,
+    title: String,
+    subtitle: String?,
+    iconKey: String,
+    selected: Boolean,
+    accent: ProfileAccent = ProfileAccent.DEFAULT,
+    onClick: () -> Unit
+) {
     Box(Modifier.padding(horizontal = GroupInset).padding(top = if (index == 0) 0.dp else GroupGap)) {
         GroupRow(
             index = index,
             count = count,
             title = title,
             subtitle = subtitle,
-            leading = { ProfileBadge(iconKey, 40.dp, active = selected, onContainer = selected) },
+            leading = { ProfileBadge(iconKey, 40.dp, active = selected, onContainer = selected, accent = accent) },
             selected = selected,
             onClick = onClick
         ) {

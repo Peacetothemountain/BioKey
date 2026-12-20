@@ -303,8 +303,12 @@ class LockScreenActivity : ComponentActivity() {
         return true
     }
 
-    private fun isTargetUnlocked(pkg: String) =
-        !vault.isProtectionActive() || LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))
+    private fun isTargetUnlocked(pkg: String): Boolean {
+        val lockedByHandoff = com.android.BioKey.core.security.HandoffMode.locksPackage(pkg, packageName)
+        if (!lockedByHandoff && !vault.isProtectionActive()) return true
+        val timeout = if (lockedByHandoff) com.android.BioKey.core.data.LockTimeoutMode.IMMEDIATE else vault.getTimeoutMode(pkg)
+        return LockStateTracker.isAppUnlocked(pkg, timeout)
+    }
 
     /** What this screen covers needs it no more: its app is unlocked, or its settings page allowed. */
     private fun isUnlocked() =
@@ -313,6 +317,8 @@ class LockScreenActivity : ComponentActivity() {
     private fun bindCover() {
         if (isSelfProtection) {
             cover.bind(getString(R.string.brand_name), null, isBioKey = true)
+        } else if (vault.isDiscreetCoverEnabled()) {
+            cover.bind("", null, isBioKey = false, accent = null, dark = null, discreet = true)
         } else {
             val pkg = lockedPackage
             val cached = AppInfoCache.get(pkg)
@@ -666,9 +672,9 @@ class LockScreenActivity : ComponentActivity() {
         // A device lock while the prompt is up ends every session, this one included.
         val generation = LockStateTracker.lockGeneration()
         // Other locked apps on screen with this one (split screen, another display): one prompt
-        // names them all and unlocks them all, rather than one prompt after another. Its misses
-        // and its unlock are recorded under all their names.
-        val others = if (selfProtection) emptyList() else lockedAppsOnScreenWith(pkg).take(2)
+        // names them all and unlocks them all, rather than one prompt after another — never bundling
+        // an app whose effective authentication policy is stricter than [pkg]'s.
+        val others = if (selfProtection) emptyList() else compatibleCoLockedApps(pkg)
         val name = if (selfProtection) getString(R.string.brand_name) else appsNamed(resources, (listOf(pkg) + others).map { AppInfoCache.quickLabel(this, it) })
         closePassphraseEntry()
         cover.setStatus(null, permanentLockout = false)
@@ -680,7 +686,17 @@ class LockScreenActivity : ComponentActivity() {
             appName = name,
             packageName = pkg,
             passphraseEntry = true,
-            onSuccess = { onAuthenticated(pkg, selfProtection, generation, others) },
+            onSuccess = {
+                if (!selfProtection && SecurityEngine.requiresPassphraseSecondFactor(this, pkg)) {
+                    InstantShieldOverlay.onPrompt(pkg, showing = false)
+                    cover.setStatus(getString(R.string.prompt_two_factor_passphrase), permanentLockout = false)
+                    cover.setPassphraseOffered(false)
+                    cover.setActionsVisible(true)
+                    openPassphrase(forSecondFactor = true, secondFactorGeneration = generation, secondFactorOthers = others)
+                } else {
+                    onAuthenticated(pkg, selfProtection, generation, others)
+                }
+            },
             onError = { code, message ->
                 // "Use passphrase" on the prompt, or no face or fingerprint to ask for: its entry, on the cover.
                 if (code == SecurityEngine.ERROR_USE_PASSPHRASE) {
@@ -725,7 +741,9 @@ class LockScreenActivity : ComponentActivity() {
             // The others the prompt named, still locked: unlocked by it too, but only once seen on
             // screen (the split screen this lock screen hid forming again), never one that isn't.
             for (other in others) {
-                if (!vault.isAppLocked(other) || LockStateTracker.isAppUnlocked(other, vault.getTimeoutMode(other))) continue
+                if (!LockDecisionCoordinator.isEffectivelyLocked(this, vault, other) ||
+                    LockStateTracker.isAppUnlocked(other, LockDecisionCoordinator.timeoutMode(vault, packageName, other))
+                ) continue
                 EngineTrace.record("u.named", other)
                 LockStateTracker.nameAlongside(other, generation)
                 DiagnosticLog.log("$other named with $pkg by the same prompt: unlocked once it's on screen")
@@ -735,8 +753,26 @@ class LockScreenActivity : ComponentActivity() {
         finishSilently()
     }
 
-    /** "Use passphrase" is among the cover's buttons exactly while the passphrase is a way in ([SecurityEngine.passphraseStandsIn]). */
-    private fun offerPassphrase() = cover.setPassphraseOffered(SecurityEngine.passphraseStandsIn(this))
+    /** Effective auth strictness rank: 1 = any/PIN, 2 = biometric-only, 3 = biometric + passphrase 2FA. */
+    private fun effectiveAuthRank(pkg: String): Int = when {
+        SecurityEngine.requiresPassphraseSecondFactor(this, pkg) -> 3
+        SecurityEngine.biometricOnlyRequestedFor(this, pkg) -> 2
+        else -> 1
+    }
+
+    /** Co-visible locked apps whose auth policy is no stricter than [pkg]'s (so bundling cannot bypass stricter policies). */
+    private fun compatibleCoLockedApps(pkg: String): List<String> {
+        val rank = effectiveAuthRank(pkg)
+        return lockedAppsOnScreenWith(pkg).filter { effectiveAuthRank(it) <= rank }.take(2)
+    }
+
+    /** "Use passphrase" is among the cover's buttons when the passphrase is a standalone way in for this target. */
+    private fun offerPassphrase() {
+        val pkg = if (isSelfProtection) packageName else lockedPackage
+        val offered = SecurityEngine.passphraseStandsIn(this, pkg) &&
+            (!SecurityEngine.requiresPassphraseSecondFactor(this, pkg) || !SecurityEngine.hasStrongBiometric(this))
+        cover.setPassphraseOffered(offered)
+    }
 
     /**
      * One opening of the passphrase's entry: what it would unlock, and the wrong tries it saw (the
@@ -762,8 +798,18 @@ class LockScreenActivity : ComponentActivity() {
      * straight away where no face or fingerprint can be asked for. A wait still running from
      * earlier misses shows at once.
      */
-    private fun openPassphrase() {
-        if (isFinishing || isDestroyed || !SecurityEngine.passphraseStandsIn(this)) return
+    private fun openPassphrase() = openPassphrase(forSecondFactor = false)
+
+    private fun openPassphrase(
+        forSecondFactor: Boolean,
+        secondFactorGeneration: Int = LockStateTracker.lockGeneration(),
+        secondFactorOthers: List<String>? = null
+    ) {
+        val targetForPolicy = if (isSelfProtection) packageName else lockedPackage
+        val standaloneAllowed = SecurityEngine.passphraseStandsIn(this, targetForPolicy) &&
+            (!SecurityEngine.requiresPassphraseSecondFactor(this, targetForPolicy) || !SecurityEngine.hasStrongBiometric(this))
+        val allowed = forSecondFactor || standaloneAllowed
+        if (isFinishing || isDestroyed || !allowed) return
         val pkg = lockedPackage
         val selfProtection = isSelfProtection
         // A cover held over this lock screen (compatibility mode, the app still showing in a small
@@ -777,11 +823,11 @@ class LockScreenActivity : ComponentActivity() {
         }
         // As for a prompt: a device lock while the entry is up ends every session, this one included.
         val entry = PassphraseEntry(
-            pkg, selfProtection, LockStateTracker.lockGeneration(),
-            if (selfProtection) emptyList() else lockedAppsOnScreenWith(pkg).take(2)
+            pkg, selfProtection, if (forSecondFactor) secondFactorGeneration else LockStateTracker.lockGeneration(),
+            secondFactorOthers ?: if (selfProtection) emptyList() else compatibleCoLockedApps(pkg)
         )
         engine.resetAuthenticatingStateFor(this)
-        cover.setStatus(null, permanentLockout = false)
+        if (!forSecondFactor) cover.setStatus(null, permanentLockout = false)
         passphraseEntry = entry
         cover.showPassphraseEntry(
             onSubmit = { typed -> checkPassphrase(typed, entry) },

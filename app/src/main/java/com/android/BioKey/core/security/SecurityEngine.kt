@@ -146,12 +146,42 @@ class SecurityEngine private constructor() {
             SecurityVault.getInstance(context).isBiometricOnly() && hasStrongBiometric(context)
 
         /**
+         * Whether [packageName] asks for a strong face or fingerprint only (never the screen lock),
+         * honoring any per-profile [com.android.BioKey.core.data.ProfileAuthPolicy] override first.
+         * BioKey itself (and self-protection) always follows the global setting.
+         */
+        fun biometricOnlyRequestedFor(context: Context, packageName: String?): Boolean {
+            val vault = SecurityVault.getInstance(context)
+            if (packageName.isNullOrBlank() || packageName == context.packageName) return vault.isBiometricOnly()
+            return when (vault.getAuthPolicy(packageName)) {
+                com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> false
+                com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_ONLY,
+                com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE -> true
+                null -> vault.isBiometricOnly()
+            }
+        }
+
+        fun biometricOnlyFor(context: Context, packageName: String?): Boolean =
+            biometricOnlyRequestedFor(context, packageName) && hasStrongBiometric(context)
+
+        /**
+         * Whether [packageName]'s profile requires a second factor (BioKey's passphrase) after
+         * biometric authentication succeeds. Only active when a passphrase is set.
+         */
+        fun requiresPassphraseSecondFactor(context: Context, packageName: String?): Boolean {
+            if (packageName.isNullOrBlank() || packageName == context.packageName) return false
+            val policy = SecurityVault.getInstance(context).getAuthPolicy(packageName)
+            return policy == com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE &&
+                OwnerPassphrase.isSet(context)
+        }
+
+        /**
          * "Face or fingerprint only" is on and the owner has set a passphrase: that, not the screen
          * lock, is the other way into a locked app. Offered on the prompt, and what is asked for
          * when no face or fingerprint can be used at all.
          */
-        fun passphraseStandsIn(context: Context): Boolean =
-            SecurityVault.getInstance(context).isBiometricOnly() && OwnerPassphrase.isSet(context)
+        fun passphraseStandsIn(context: Context, packageName: String? = null): Boolean =
+            biometricOnlyRequestedFor(context, packageName) && OwnerPassphrase.isSet(context)
     }
 
     private class Attempt(val packageName: String, val host: WeakReference<Activity>, val cancel: CancellationSignal) {
@@ -381,9 +411,13 @@ class SecurityEngine private constructor() {
         active = attempt
         val app = activity.applicationContext
         val name = appName.ifBlank { activity.getString(R.string.brand_name) }
-        val vaultBiometricOnly = SecurityVault.getInstance(activity).isBiometricOnly()
+        val vault = SecurityVault.getInstance(activity)
+        val vaultBiometricOnly = biometricOnlyRequestedFor(activity, packageName)
         val strongCheck = if (vaultBiometricOnly) strongStatus(activity) else null
         val faceOrFingerOnly = vaultBiometricOnly && strongCheck == BiometricManager.BIOMETRIC_SUCCESS
+        val twoFactor = requiresPassphraseSecondFactor(activity, packageName)
+        // In 2FA mode, passphrase is required AFTER biometric succeeds, not offered as a bypass while biometric works.
+        val passphraseFallback = passphraseEntry && vaultBiometricOnly && OwnerPassphrase.isSet(activity) && (!twoFactor || !faceOrFingerOnly)
         val passphrase = passphraseEntry && vaultBiometricOnly && OwnerPassphrase.isSet(activity)
         BiometricEnrollment.checkSoon(activity)
         // "Face or fingerprint only" with a passphrase set, and no face or fingerprint that can be
@@ -465,15 +499,21 @@ class SecurityEngine private constructor() {
             }
         }
 
+        val discreetTitle = packageName != app.packageName && vault.isDiscreetCoverEnabled()
+        val resolvedTitle = promptTitle ?: if (discreetTitle) {
+            activity.getString(R.string.prompt_unlock_discreet)
+        } else {
+            activity.getString(R.string.prompt_unlock, name)
+        }
         try {
             BiometricPrompt.Builder(activity)
-                .setTitle(promptTitle ?: activity.getString(R.string.prompt_unlock, name))
+                .setTitle(resolvedTitle)
                 .setSubtitle(activity.getString(if (faceOrFingerOnly) R.string.prompt_use_biometric else R.string.prompt_verify))
                 .apply {
                     if (faceOrFingerOnly) {
                         // No "Use PIN": someone who knows the screen lock can't use it here.
                         setAllowedAuthenticators(BIOMETRIC_STRONG)
-                        if (passphrase) {
+                        if (passphraseFallback) {
                             // In Cancel's place (Back still cancels): the other way in.
                             setOtherWayIn(activity.getString(R.string.prompt_use_passphrase), activity) {
                                 callback.onAuthenticationError(ERROR_USE_PASSPHRASE, "")

@@ -387,6 +387,42 @@
             </intent-filter>
         </service>
 
+        <!-- Quick Settings "Hand-off mode": keeps only the current app open while locking all
+             other apps immediately. Starting needs no authentication; ending opens BioKey. -->
+        <service
+            android:name=".feature.tile.HandoffTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_lock_all"
+            android:label="@string/handoff_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Offline profile-schedule boundary receiver. Not exported: only BioKey's own alarm wakes it. -->
+        <receiver
+            android:name=".core.security.ProfileScheduleController$Receiver"
+            android:exported="false" />
+
+        <!-- Home-screen status & one-tap re-lock widget. -->
+        <receiver
+            android:name=".feature.widget.BioKeyWidgetProvider"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/biokey_widget_info" />
+        </receiver>
+
+        <!-- Non-exported receiver for the widget's Re-lock button (prevents third-party spoofing). -->
+        <receiver
+            android:name=".feature.widget.BioKeyWidgetProvider$RelockReceiver"
+            android:exported="false" />
+
         <service
             android:name=".feature.lock.UsageWatchService"
             android:exported="false"

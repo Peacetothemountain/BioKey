@@ -46,6 +46,7 @@ class BioKeyBootReceiver : BroadcastReceiver() {
             try {
                 val vault = SecurityVault.getInstance(appContext)
                 if (vault.isSetupCompleted()) {
+                    vault.refreshSchedules()
                     // Compatibility mode may start here (boot is allowed to start it).
                     ProtectionEngine.refresh(appContext)
                     // Either engine running is protecting: the one expected may hand over to the

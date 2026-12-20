@@ -91,7 +91,7 @@ internal class MaskController(
      * for as long as the prompt waits (a fingerprint prompt has no time limit).
      */
     fun update(list: List<AccessibilityWindowInfo>, full: Boolean) {
-        if (!vault.isProtectionActive()) {
+        if (!LockDecisionCoordinator.isProtectionEffective(vault)) {
             masks.clear()
             maskedApps = emptySet()
             return
@@ -154,8 +154,8 @@ internal class MaskController(
     /** The patch window [w] needs, if any: see [update]. */
     private fun maskTarget(w: AccessibilityWindowInfo, list: List<AccessibilityWindowInfo>, full: Boolean): WindowMask.Target? {
         val pkg = host.knownPackage(w.id) ?: (if (w.isInPictureInPictureMode) host.packageOf(w) else null) ?: return null
-        if (pkg == context.packageName || !host.isCoverable(pkg) || !vault.isAppLocked(pkg) ||
-            LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))
+        if (pkg == context.packageName || !host.isCoverable(pkg) || !LockDecisionCoordinator.isEffectivelyLocked(context, vault, pkg) ||
+            LockStateTracker.isAppUnlocked(pkg, LockDecisionCoordinator.timeoutMode(vault, context.packageName, pkg))
         ) return null
         val bounds = Rect().also(w::getBoundsInScreen)
         val elsewhere = w.displayId != Display.DEFAULT_DISPLAY
@@ -195,11 +195,11 @@ internal class MaskController(
      */
     fun arm() {
         masks.setHidden(true)
-        if (!vault.isProtectionActive()) return
+        if (!LockDecisionCoordinator.isProtectionEffective(vault)) return
         val list = host.windowList() ?: return
         val pips = list.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isInPictureInPictureMode }.mapNotNull { w ->
             val pkg = host.packageOf(w) ?: return@mapNotNull null
-            if (pkg == context.packageName || !host.isCoverable(pkg) || !vault.isAppLocked(pkg)) return@mapNotNull null
+            if (pkg == context.packageName || !host.isCoverable(pkg) || !LockDecisionCoordinator.isEffectivelyLocked(context, vault, pkg)) return@mapNotNull null
             WindowMask.Target(w.id, pkg, w.displayId, Rect().also(w::getBoundsInScreen), inPip = true)
         }
         masks.add(pips)
@@ -267,7 +267,7 @@ internal class MaskController(
         } catch (t: Throwable) {
             Log.e(TAG, "Picture-in-picture check failed: ${host.describe(t)}")
             // Nothing would take this cover down again: lock the app (it fails closed from there), or stand down.
-            if (vault.isAppLocked(pkg)) host.lock(pkg, "in picture-in-picture") else shield.hide()
+            if (LockDecisionCoordinator.isEffectivelyLocked(context, vault, pkg)) host.lock(pkg, "in picture-in-picture") else shield.hide()
         }
     }
 
