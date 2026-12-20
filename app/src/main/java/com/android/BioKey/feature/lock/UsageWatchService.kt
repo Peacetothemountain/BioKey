@@ -85,10 +85,10 @@ class UsageWatchService : Service() {
         private const val FLAG_SHOW_WHEN_LOCKED = 0x800000
         private const val CHANNEL_ID = "biokey_compatibility_mode"
         private const val NOTIFICATION_ID = 2001
-        /** How often the foreground app is checked while the screen is on. */
-        private const val POLL_MS = 150L
+        /** How often the foreground app is checked while the screen is on and active. */
+        private const val POLL_MS = LockDecisionCoordinator.AdaptivePollCadence.BASE_POLL_MS
         /** Slower cadence when nothing can be locked (paused, or 0 locked apps); vault changes wake immediately. */
-        private const val IDLE_POLL_MS = 1_000L
+        private const val IDLE_POLL_MS = LockDecisionCoordinator.AdaptivePollCadence.IDLE_POLL_MS
         /**
          * A poll that found nothing, while nothing waits on the clock ([isQuiet]), isn't handed to
          * the main thread, except every this many (about 0.6 s): those keep the checks that only
@@ -117,11 +117,7 @@ class UsageWatchService : Service() {
         /** What was on screen as a lock screen was asked for counts for its prompt this long ([lockedOnScreenWith]). */
         private const val LOCKED_AT_LOCK_MS = 60_000L
         /** With no cover up to check, how long a lock screen has to come up before its app is sent Home ([checkLockScreenSoon]). */
-        private const val LOCK_SCREEN_CHECK_MS = 1_000L
-        /** With sessions kept through a screen-off, how often the phone is asked whether it has locked ([checkPhoneLockInTheDark]). */
-        private const val PHONE_LOCK_CHECK_MS = 2_000L
-        /** Upper bound for [checkPhoneLockInTheDark] once Smart Lock is confirmed holding the phone unlocked. */
-        private const val PHONE_LOCK_CHECK_MAX_MS = 15_000L
+        private const val LOCK_SCREEN_CHECK_MS = LockDecisionCoordinator.LOCK_SCREEN_CHECK_MS
         private val LOCK_SCREEN_CLASS = LockScreenActivity::class.java.name
 
         private val _running = MutableStateFlow(false)
@@ -159,7 +155,8 @@ class UsageWatchService : Service() {
         fun appInFrontForTile(context: Context): String? {
             if (!isRunning) return FrontApp.last
             val vault = SecurityVault.getInstance(context)
-            val reading = vault.globalLockEnabledFlow.value && vault.getLockedPackages().isNotEmpty()
+            val reading = com.android.BioKey.core.security.HandoffMode.isActive ||
+                (vault.globalLockEnabledFlow.value && vault.getLockedPackages().isNotEmpty())
             return if (reading) FrontApp.last else UsageReader.appInFrontNow(context)
         }
 
@@ -322,18 +319,26 @@ class UsageWatchService : Service() {
      */
     @Volatile private var quiet = false
 
+    private val pollCadence = LockDecisionCoordinator.AdaptivePollCadence()
+
+    private fun isEffectivelyLocked(pkg: String): Boolean =
+        LockDecisionCoordinator.isEffectivelyLocked(this, vault, pkg, isLauncher = ForegroundRules.isLauncher(this, pkg))
+
+    private fun effectiveTimeout(pkg: String) = LockDecisionCoordinator.timeoutMode(vault, packageName, pkg)
+
     private val pollTask = object : Runnable {
         override fun run() {
             if (!polling) return
             val batch = reader.read()
             if (EngineTrace.enabled) traceBatch(batch)
-            if (shouldHandOver(batch)) handler.post { onBatch(batch) }
-            val nextDelay = if (batch.idle) {
-                val until = vault.pausedUntilFlow.value
-                if (until > 0L) (until - System.currentTimeMillis()).coerceIn(POLL_MS, IDLE_POLL_MS) else IDLE_POLL_MS
-            } else {
-                POLL_MS
-            }
+            val news = hasBatchNews(batch)
+            if (shouldHandOver(batch, news)) handler.post { onBatch(batch) }
+            val nextDelay = pollCadence.nextDelay(
+                hasActivityNews = news,
+                engineQuiet = quiet,
+                idle = batch.idle,
+                pausedUntilWall = vault.pausedUntilFlow.value
+            )
             workerHandler.postDelayed(this, nextDelay)
         }
     }
@@ -354,10 +359,12 @@ class UsageWatchService : Service() {
         EngineTrace.record("c.poll", if (batch.fresh) 1 else 0, *fields.toTypedArray())
     }
 
-    /** Whether [batch] goes to the main thread: anything new, or a heartbeat ([QUIET_HEARTBEAT_POLLS]). */
-    private fun shouldHandOver(batch: Batch): Boolean {
-        val news = batch.events.isNotEmpty() || batch.older.isNotEmpty() || batch.fresh || batch.rebasedFrom != null ||
+    private fun hasBatchNews(batch: Batch): Boolean =
+        batch.events.isNotEmpty() || batch.older.isNotEmpty() || batch.fresh || batch.rebasedFrom != null ||
             batch.missing != null || batch.deviceLocked != handedOverLocked || batch.idle != handedOverIdle
+
+    /** Whether [batch] goes to the main thread: anything new, or a heartbeat ([QUIET_HEARTBEAT_POLLS]). */
+    private fun shouldHandOver(batch: Batch, news: Boolean = hasBatchNews(batch)): Boolean {
         if (!news && quiet && ++quietPolls < QUIET_HEARTBEAT_POLLS) return false
         quietPolls = 0
         handedOverLocked = batch.deviceLocked
@@ -684,9 +691,12 @@ class UsageWatchService : Service() {
             }
         }
         pauseWatch.launch {
-            // Locked set changed: only wake idle poller (notification text doesn't list locked apps).
+            // Locked set or hand-off state changed: wake idle poller immediately.
             val vault = SecurityVault.getInstance(this@UsageWatchService)
-            vault.lockedAppsFlow.drop(1).collect {
+            merge(
+                vault.lockedAppsFlow.drop(1),
+                com.android.BioKey.core.security.HandoffMode.state.drop(1)
+            ).collect {
                 if (isRunning) wakeIdlePoller()
             }
         }
@@ -754,6 +764,7 @@ class UsageWatchService : Service() {
             // The first poll asks whether the phone is locked, and is handed over whatever it finds.
             reader.askLockStateNext()
             quietPolls = QUIET_HEARTBEAT_POLLS
+            pollCadence.reset()
             workerHandler.removeCallbacks(pollTask)
             pollTask.run()
         }
@@ -777,22 +788,18 @@ class UsageWatchService : Service() {
      * it) whether it has, while the screen stays off (no polls run then): locked, every session
      * ends and the app left in front is covered behind the keyguard ([onLockAll]).
      */
-    private var phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
+    private val phoneLockBackoff = LockDecisionCoordinator.PhoneLockBackoff()
 
     private fun checkPhoneLockInTheDark() {
-        phoneLockCheckDelay = PHONE_LOCK_CHECK_MS
         handler.removeCallbacks(phoneLockCheck)
-        handler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+        handler.postDelayed(phoneLockCheck, phoneLockBackoff.reset())
     }
 
     private val phoneLockCheck: Runnable = Runnable {
         if (!isRunning || !LockStateTracker.awaitingPhoneLock || isInteractive()) return@Runnable
         LockStateTracker.onDeviceLockState(deviceLockedNow()) { !isInteractive() && keyguardLocked() }
         if (LockStateTracker.awaitingPhoneLock) {
-            if (LockStateTracker.isTrustedKeyguardSeen) {
-                phoneLockCheckDelay = (phoneLockCheckDelay * 2).coerceAtMost(PHONE_LOCK_CHECK_MAX_MS)
-            }
-            handler.postDelayed(phoneLockCheck, phoneLockCheckDelay)
+            handler.postDelayed(phoneLockCheck, phoneLockBackoff.nextDelay(LockStateTracker.isTrustedKeyguardSeen))
         }
     }
 
@@ -820,8 +827,8 @@ class UsageWatchService : Service() {
      * the screensaver), as the accessibility engine's.
      */
     private fun coverBehindKeyguard(pkg: String, why: String) {
-        if (pkg == packageName || ForegroundRules.isLauncher(this, pkg) || !vault.isAppLocked(pkg) ||
-            LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))
+        if (pkg == packageName || ForegroundRules.isLauncher(this, pkg) || !isEffectivelyLocked(pkg) ||
+            LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))
         ) return
         DiagnosticLog.log("Covered $pkg ($why)")
         LockStateTracker.setRegularLockPending(pkg)
@@ -888,7 +895,7 @@ class UsageWatchService : Service() {
         if (sideVisible.isNotEmpty() || pausedBehind.isNotEmpty() || pausedShowing.isNotEmpty()) return false
         if (held != null || expanding != null || deferred != null || shield.isShowing || LockScreenActivity.isLockScreenResumed) return false
         val fg = foreground ?: return true
-        return fg == packageName || !vault.isAppLocked(fg) || LockStateTracker.isAppUnlocked(fg, vault.getTimeoutMode(fg))
+        return fg == packageName || !isEffectivelyLocked(fg) || LockStateTracker.isAppUnlocked(fg, effectiveTimeout(fg))
     }
 
     /** Something other than a poll changed what is known: the next poll is handed over whatever it finds. */
@@ -1042,7 +1049,7 @@ class UsageWatchService : Service() {
     }
 
     private fun lockedWithoutSession(pkg: String): Boolean =
-        pkg != packageName && vault.isAppLocked(pkg) && !LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))
+        pkg != packageName && isEffectivelyLocked(pkg) && !LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))
 
     /**
      * A window that floats over the app below: a system dialog or sheet, a sign-in sheet, a Play
@@ -1050,7 +1057,7 @@ class UsageWatchService : Service() {
      * as one, even when a lock screen closes onto it.
      */
     private fun isFloating(event: UsageEvent) =
-        event.app == null || (event.pkg == PKG_PLAY_STORE && !vault.isAppLocked(PKG_PLAY_STORE))
+        event.app == null || (event.pkg == PKG_PLAY_STORE && !isEffectivelyLocked(PKG_PLAY_STORE))
 
     private fun handleForeground(event: UsageEvent) {
         val floating = isFloating(event)
@@ -1060,7 +1067,7 @@ class UsageWatchService : Service() {
 
     private fun handleForeground(pkg: String?, activityClass: String?, floating: Boolean = false) {
         if (pkg != null && pkg != packageName) endOwnTrips(pkg)
-        if (!vault.isProtectionActive()) {
+        if (!LockDecisionCoordinator.isProtectionEffective(vault)) {
             if (pkg != null) {
                 foreground = pkg
                 foregroundClass = activityClass
@@ -1085,12 +1092,12 @@ class UsageWatchService : Service() {
         // Back moments after Home came over it, before Android had even stopped it (it holds that
         // back about a second): it was left all the same, and comes back now.
         homeOver.remove(pkg)?.let { since ->
-            if (SystemClock.elapsedRealtime() - since < QUICK_RETURN_MS && vault.isAppLocked(pkg) &&
-                LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))
-            ) LockStateTracker.onAppLeft(pkg, vault.getTimeoutMode(pkg), null)
+            if (SystemClock.elapsedRealtime() - since < QUICK_RETURN_MS && isEffectivelyLocked(pkg) &&
+                LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))
+            ) LockStateTracker.onAppLeft(pkg, effectiveTimeout(pkg), null)
         }
         if (ForegroundRules.isLauncher(this, pkg)) {
-            if (previous != null && previous != pkg && previous != packageName && vault.isAppLocked(previous)) homeOver[previous] = SystemClock.elapsedRealtime()
+            if (previous != null && previous != pkg && previous != packageName && isEffectivelyLocked(previous)) homeOver[previous] = SystemClock.elapsedRealtime()
         } else {
             homeOver.clear()
         }
@@ -1099,24 +1106,24 @@ class UsageWatchService : Service() {
             // a session hops there, as the one in front does (below), and once that lock screen
             // closes onto them it is back (onBatch) rather than having left.
             for (entry in sideVisible.entries) {
-                if (vault.isAppLocked(entry.key) && LockStateTracker.isAppUnlocked(entry.key, vault.getTimeoutMode(entry.key))) entry.setValue(true)
+                if (isEffectivelyLocked(entry.key) && LockStateTracker.isAppUnlocked(entry.key, effectiveTimeout(entry.key))) entry.setValue(true)
             }
         }
         for (entry in sideVisible.entries) {
             if (entry.value && hopTo(pkg, activityClass, entry.key) == null) entry.setValue(false)
         }
 
-        if (previous != null && previous != pkg && previous != packageName && vault.isAppLocked(previous)) {
+        if (previous != null && previous != pkg && previous != packageName && isEffectivelyLocked(previous)) {
             val hop = hopTo(pkg, activityClass, previous)
             if (activities.isVisible(previous)) {
                 // Still showing: beside this one in split screen, in picture-in-picture, or on its
                 // way out. It has left once its activities have stopped (see reconcile).
                 sideVisible[previous] = hop != null
             } else {
-                LockStateTracker.onAppLeft(previous, vault.getTimeoutMode(previous), hop)
+                LockStateTracker.onAppLeft(previous, effectiveTimeout(previous), hop)
             }
         }
-        LockStateTracker.onForegroundChanged(pkg, vault::getTimeoutMode) { ForegroundRules.isHopTarget(this, it, activityClass) }
+        LockStateTracker.onForegroundChanged(pkg, ::effectiveTimeout) { ForegroundRules.isHopTarget(this, it, activityClass) }
 
         // BioKey's own screens (its lock screen, its main UI) authenticate on their own.
         if (pkg == packageName) {
@@ -1129,11 +1136,11 @@ class UsageWatchService : Service() {
             return
         }
 
-        if (!vault.isAppLocked(pkg)) {
+        if (!isEffectivelyLocked(pkg)) {
             hideShieldUnlessLocking(pkg)
             return
         }
-        if (LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))) {
+        if (LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))) {
             LockStateTracker.onAppVisible(pkg)
             hideShieldUnlessLocking(pkg)
             return
@@ -1183,7 +1190,7 @@ class UsageWatchService : Service() {
         if (foreground != packageName || foregroundClass != LOCK_SCREEN_CLASS || pkg == packageName) return null
         val target = lockScreenTarget?.takeIf { it != pkg } ?: return null
         if (!floating && hopTo(pkg, activityClass, target) == null) return null
-        if (!vault.isAppLocked(target) || !LockStateTracker.isAppUnlocked(target, vault.getTimeoutMode(target))) return null
+        if (!isEffectivelyLocked(target) || !LockStateTracker.isAppUnlocked(target, effectiveTimeout(target))) return null
         LockStateTracker.onAppVisible(target)
         return target
     }
@@ -1198,9 +1205,9 @@ class UsageWatchService : Service() {
      * [reconcile]): nothing else would look at it again while it stays there.
      */
     private fun handleOtherResume(pkg: String) {
-        if (pkg == packageName || pkg == foreground || !vault.isAppLocked(pkg)) return
+        if (pkg == packageName || pkg == foreground || !isEffectivelyLocked(pkg)) return
         if (!activities.isVisible(pkg)) return // Came and went (a trampoline): nothing showed.
-        if (LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))) {
+        if (LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))) {
             LockStateTracker.onAppVisible(pkg)
             sideVisible[pkg] = hopTo(foreground, foregroundClass, pkg) != null
             return
@@ -1235,21 +1242,21 @@ class UsageWatchService : Service() {
         // foreground app: Android emits ACTIVITY_STOPPED for [foreground] while [handleForeground]
         // ignored the floating resume, so start session aging/hop countdown just like SessionRules.
         val fg = foreground
-        if (fg != null && fg != packageName && vault.isAppLocked(fg) &&
-            LockStateTracker.isAppUnlocked(fg, vault.getTimeoutMode(fg)) && activities.isGone(fg)
+        if (fg != null && fg != packageName && isEffectivelyLocked(fg) &&
+            LockStateTracker.isAppUnlocked(fg, effectiveTimeout(fg)) && activities.isGone(fg)
         ) {
-            LockStateTracker.onAppLeft(fg, vault.getTimeoutMode(fg), hopTo(lastFloatingPkg, null, fg))
+            LockStateTracker.onAppLeft(fg, effectiveTimeout(fg), hopTo(lastFloatingPkg, null, fg))
         }
         for ((pkg, mayHop) in sideVisible.toList()) {
             if (pkg == foreground) {
                 sideVisible -= pkg
             } else if (activities.isGone(pkg)) {
                 sideVisible -= pkg
-                if (vault.isAppLocked(pkg)) {
+                if (isEffectivelyLocked(pkg)) {
                     val hop = if (mayHop) hopTo(foreground, foregroundClass, pkg) else null
-                    LockStateTracker.onAppLeft(pkg, vault.getTimeoutMode(pkg), hop)
+                    LockStateTracker.onAppLeft(pkg, effectiveTimeout(pkg), hop)
                 }
-            } else if (activities.isVisible(pkg) && vault.isAppLocked(pkg) && LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))) {
+            } else if (activities.isVisible(pkg) && isEffectivelyLocked(pkg) && LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))) {
                 // Still showing, unlocked: in use, as in the accessibility engine (SessionRules).
                 // An app unlocked as it went into picture-in-picture over its own lock screen,
                 // which then closed onto Home, never comes to the front: without this its session
@@ -1477,7 +1484,7 @@ class UsageWatchService : Service() {
      */
     private fun isHeldOpen(pkg: String): Boolean {
         val (app, activity) = held ?: return false
-        return app == pkg && isRunning && !permissionLost && vault.isProtectionActive() &&
+        return app == pkg && isRunning && !permissionLost && LockDecisionCoordinator.isProtectionEffective(vault) &&
             activities.isPaused(activity) && lockedWithoutSession(pkg)
     }
 
@@ -1495,7 +1502,7 @@ class UsageWatchService : Service() {
     private fun releaseHeld() {
         val (pkg, activity) = held ?: return
         if (isHeldOpen(pkg)) return
-        if (activities.isPaused(activity) && vault.isAppLocked(pkg) && LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg))) {
+        if (activities.isPaused(activity) && isEffectivelyLocked(pkg) && LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))) {
             LockStateTracker.onAppVisible(pkg)
             if (pkg != foreground) sideVisible.putIfAbsent(pkg, false)
         }
@@ -1607,8 +1614,8 @@ class UsageWatchService : Service() {
             val locked = keyguardLocked()
             when {
                 // Unlocked (its session), or protection off, meanwhile: nothing to do.
-                !isRunning || !vault.isProtectionActive() || !vault.isAppLocked(pkg) ||
-                    LockStateTracker.isAppUnlocked(pkg, vault.getTimeoutMode(pkg)) -> keyguardWaits -= pkg
+                !isRunning || (!vault.isProtectionActive() && !com.android.BioKey.core.security.HandoffMode.isActive) || !isEffectivelyLocked(pkg) ||
+                    LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg)) -> keyguardWaits -= pkg
                 // The phone unlocked and another app opened: looked at as usual (never a lock
                 // screen over the next one, nor its cover left over it).
                 !locked && foreground != pkg -> {

@@ -135,7 +135,15 @@ object ProtectionGaps {
          */
         PASSPHRASE_SET(R.string.change_passphrase_set, fromScreenLock = false),
         PASSPHRASE_CHANGED(R.string.change_passphrase_changed, fromScreenLock = false),
-        PASSPHRASE_REMOVED(R.string.change_passphrase_removed, fromScreenLock = false);
+        PASSPHRASE_REMOVED(R.string.change_passphrase_removed, fromScreenLock = false),
+        /** Persisted vault failed its Keystore HMAC integrity check and fell back to immediate re-lock. */
+        VAULT_TAMPERED(R.string.change_vault_tampered, fromScreenLock = false),
+        /** Profile's per-profile unlock requirement weakened. */
+        PROFILE_AUTH_WEAKENED(R.string.change_profile_auth_weakened),
+        /** Profile's offline schedule added, edited, or cleared. */
+        PROFILE_SCHEDULE_CHANGED(R.string.change_profile_schedule_changed),
+        /** "Hide app name and icon on lock cover" switched off. */
+        DISCREET_COVER_OFF(R.string.change_discreet_cover_off);
 
         fun encode(vararg args: String) = (listOf(CODE_MARK + name) + args.map { AppText.cleanLabel(it, 80) }).joinToString(SEPARATOR)
 

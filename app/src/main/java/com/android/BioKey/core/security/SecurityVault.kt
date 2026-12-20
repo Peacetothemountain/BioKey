@@ -13,6 +13,9 @@ import com.android.BioKey.core.data.AppClassifier
 import com.android.BioKey.core.data.AppText
 import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.data.PasswordManager
+import com.android.BioKey.core.data.ProfileAccent
+import com.android.BioKey.core.data.ProfileAuthPolicy
+import com.android.BioKey.core.data.ProfileSchedule
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.diagnostics.logDuration
@@ -20,13 +23,10 @@ import java.util.UUID
 import java.util.concurrent.Future
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import com.android.BioKey.core.bestEffort
@@ -57,6 +57,36 @@ class SecurityVault private constructor(private val context: Context) {
         fun onSelected(context: Context, packages: Collection<String>) {}
         /** Protection paused: nothing should stay covered. */
         fun onPaused() {}
+        /** Any vault configuration change (locks, profiles, pause, preferences) — for widgets & shortcuts. */
+        fun onVaultChanged(context: Context) {}
+    }
+
+    /**
+     * Preview of what re-sorting built-in profiles ([planProfileResort]) would change:
+     * - [moves]: apps inside a built-in profile whose category belongs to another built-in profile (`pkg -> targetProfileId`).
+     * - [removals]: apps inside a built-in profile that the classifier says are everyday utilities/general apps.
+     * - [additions]: apps outside any profile (and not manually excluded) that auto-sort would now file (`pkg -> targetProfileId`).
+     *
+     * Custom profiles and standalone manually locked apps are never touched.
+     */
+    data class ProfileResortPlan(
+        val moves: List<Pair<String, String>>,
+        val removals: Set<String>,
+        val additions: List<Pair<String, String>>
+    ) {
+        val isEmpty: Boolean get() = moves.isEmpty() && removals.isEmpty() && additions.isEmpty()
+        val totalChanges: Int get() = moves.size + removals.size + additions.size
+    }
+
+    /** Dry-run preview of restoring a backup in Replace or Merge mode. */
+    data class RestorePreview(
+        val addedLocks: Set<String>,
+        val removedLocks: Set<String>,
+        val affectedProfiles: Int,
+        val uninstalledInBackup: Int,
+        val settingsChanged: Boolean
+    ) {
+        val isEmpty: Boolean get() = addedLocks.isEmpty() && removedLocks.isEmpty() && affectedProfiles == 0 && !settingsChanged
     }
 
     companion object {
@@ -105,12 +135,21 @@ class SecurityVault private constructor(private val context: Context) {
         private const val KEY_SELF_PROTECTION = "accessibility_self_protection_enabled"
         /** The lock-screen camera and the emergency dialer open over the keyguard uncovered, as Android's App lock lets them. */
         private const val KEY_KEYGUARD_CAMERA = "keyguard_camera_allowed"
-        /** 2: profile membership no longer implies locked; [KEY_LOCKED] holds each app's own switch. */
+        /** Discreet cover: hide locked app name, icon, and accent glow on covers and prompts. */
+        private const val KEY_DISCREET_COVER = "discreet_cover_enabled"
+        /** Wall-clock timestamp of the most recent encrypted backup created on this device (0 if never). */
+        private const val KEY_LAST_BACKUP_AT = "last_backup_at_wall"
+        /** True when vault configuration changed after the last backup. */
+        private const val KEY_CHANGED_SINCE_BACKUP = "changed_since_backup"
+        /** Hardware Keystore HMAC-SHA256 tag over canonical vault fields (model version 4+). */
+        private const val KEY_INTEGRITY_MAC = "vault_integrity_mac"
+        /** 2: profile membership no longer implies locked; 3: presets follow Settings; 4: HMAC integrity + per-profile auth/schedules. */
         private const val KEY_MODEL_VERSION = "lock_model_version"
-        private const val MODEL_VERSION = 3
+        private const val MODEL_VERSION = 4
 
-        /** A timed pause restored after a reboot never runs longer than this (wall clock can lie). */
-        private const val MAX_RESTORED_PAUSE_MS = 60 * 60_000L
+        /** Wall clock used for schedule evaluation; replaceable in tests. */
+        @VisibleForTesting
+        internal var scheduleClock: () -> Long = System::currentTimeMillis
 
         /**
          * Every profile id starts with this (the presets, [createProfile]). Anything else in stored
@@ -122,8 +161,6 @@ class SecurityVault private constructor(private val context: Context) {
         private const val MAX_ICON_KEY = 32
         private const val MAX_PACKAGES = 2_000
         private const val MAX_PACKAGE_LENGTH = 255
-        private const val MIN_PAUSE_MS = 1_000L
-        private const val MAX_PAUSE_MS = 24 * 60 * 60_000L
         private val PACKAGE_NAME = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
 
         @SuppressLint("StaticFieldLeak") // Holds only the application context, which lives as long as the process.
@@ -149,6 +186,8 @@ class SecurityVault private constructor(private val context: Context) {
             // Its writes still queued would otherwise land in the next test's storage.
             INSTANCE?.awaitPendingWrites()
             INSTANCE = null
+            scheduleClock = System::currentTimeMillis
+            VaultIntegrity.restoreHooksForTests()
         }
     }
 
@@ -203,6 +242,18 @@ class SecurityVault private constructor(private val context: Context) {
      */
     val keyguardCameraFlow: StateFlow<Boolean> = _keyguardCameraFlow.asStateFlow()
 
+    private val _discreetCoverFlow = MutableStateFlow(false)
+    /** Hides locked app icons, names, and accent glow on lock covers and prompts. */
+    val discreetCoverFlow: StateFlow<Boolean> = _discreetCoverFlow.asStateFlow()
+
+    private val _lastBackupAtFlow = MutableStateFlow(0L)
+    /** Wall-clock time when the last encrypted backup was saved on this phone, or 0 if none. */
+    val lastBackupAtFlow: StateFlow<Long> = _lastBackupAtFlow.asStateFlow()
+
+    private val _changedSinceBackupFlow = MutableStateFlow(false)
+    /** True once vault locks/profiles/settings have changed after [lastBackupAtFlow]. */
+    val changedSinceBackupFlow: StateFlow<Boolean> = _changedSinceBackupFlow.asStateFlow()
+
     private val _bulkMutationVersion = MutableStateFlow(0)
     /** Bumped after bulk vault mutations (backup restore, built-in profile re-sort) so screens refresh snapshot baselines. */
     val bulkMutationVersion: StateFlow<Int> = _bulkMutationVersion.asStateFlow()
@@ -214,7 +265,9 @@ class SecurityVault private constructor(private val context: Context) {
     @Volatile private var pausedUntilElapsed = 0L
     /** How long the timed pause was chosen for, or 0: after a reboot it never runs longer. */
     @Volatile private var pauseDurationMs = 0L
-    private var pauseExpiryJob: Job? = null
+    private val pauseController = PauseController(mainScope) {
+        if (!_globalLockEnabledFlow.value) isProtectionActive()
+    }
 
     /** Which boot this is: [pausedUntilElapsed] means nothing in any other. -1 if unknown. */
     private val bootCount: Int by lazy {
@@ -223,6 +276,13 @@ class SecurityVault private constructor(private val context: Context) {
 
     /** Per-package re-lock delay for apps in a profile. */
     @Volatile private var profileTimeouts: Map<String, LockTimeoutMode> = emptyMap()
+    /** Per-package authentication policy for apps in a profile. */
+    @Volatile private var profileAuthPolicies: Map<String, ProfileAuthPolicy> = emptyMap()
+    /** Fast check to skip Calendar evaluation when no enabled profile has an active schedule. */
+    @Volatile private var hasScheduledProfiles = false
+    /** Earliest next schedule transition (wall clock) across enabled profiles, or Long.MAX_VALUE. */
+    @Volatile private var nextScheduleBoundaryMs = Long.MAX_VALUE
+    @Volatile private var refreshingSchedules = false
 
     init {
         load()
@@ -247,12 +307,31 @@ class SecurityVault private constructor(private val context: Context) {
         return false
     }
 
-    fun isAppLocked(packageName: String): Boolean = isProtectionActive() && packageName in _lockedAppsFlow.value
+    fun isAppLocked(packageName: String): Boolean {
+        if (!isProtectionActive()) return false
+        syncScheduleBoundaryIfPassed()
+        if (!hasScheduledProfiles) return packageName in _lockedAppsFlow.value
+        if (packageName !in _selectedAppsFlow.value) return false
+        val profile = profileOf(packageName) ?: return true
+        return profile.isEffectivelyEnabled(scheduleClock())
+    }
 
-    fun getLockedPackages(): Set<String> = _lockedAppsFlow.value
+    fun getLockedPackages(): Set<String> {
+        syncScheduleBoundaryIfPassed()
+        return _lockedAppsFlow.value
+    }
+
+    private fun syncScheduleBoundaryIfPassed() {
+        if (hasScheduledProfiles && !refreshingSchedules && scheduleClock() >= nextScheduleBoundaryMs) {
+            refreshSchedules()
+        }
+    }
 
     /** The re-lock delay [packageName] follows: its profile's own, or the default in Settings. */
     fun getTimeoutMode(packageName: String): LockTimeoutMode = profileTimeouts[packageName] ?: _timeoutModeFlow.value
+
+    /** Per-profile authentication override for [packageName], or null when following Settings. */
+    fun getAuthPolicy(packageName: String): ProfileAuthPolicy? = profileAuthPolicies[packageName]
 
     fun profileOf(packageName: String): SecurityProfile? =
         _profilesFlow.value.firstOrNull { packageName in it.packages }
@@ -266,6 +345,52 @@ class SecurityVault private constructor(private val context: Context) {
     fun isAutoSortProfilesEnabled(): Boolean = _autoSortProfilesFlow.value
     fun isKeyguardCameraAllowed(): Boolean = _keyguardCameraFlow.value
     fun setKeyguardCameraAllowed(allowed: Boolean) = setPreference { _keyguardCameraFlow.value = allowed }
+    fun isDiscreetCoverEnabled(): Boolean = _discreetCoverFlow.value
+    fun setDiscreetCoverEnabled(enabled: Boolean) = setPreference { _discreetCoverFlow.value = enabled }
+
+    /** Records that the user just saved an encrypted backup on this device. */
+    fun recordBackupSaved(atMillis: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            _lastBackupAtFlow.value = atMillis
+            _changedSinceBackupFlow.value = false
+            persist(markChangedSinceBackup = false)
+        }
+    }
+
+    /** Re-evaluates offline profile schedules at a boundary or time/timezone change. */
+    fun refreshSchedules() {
+        val newlyLocked: Set<String>
+        synchronized(lock) {
+            if (refreshingSchedules) return
+            refreshingSchedules = true
+            try {
+                val before = _lockedAppsFlow.value
+                val profilesSnapshot = _profilesFlow.value
+                val locked = effectiveLocks(_selectedAppsFlow.value, profilesSnapshot)
+                newlyLocked = locked - before
+                if (locked != before) {
+                    LockStateTracker.endSessions(newlyLocked, "profile schedule active")
+                    _lockedAppsFlow.value = locked
+                }
+                rebuildProfileIndexes()
+            } finally {
+                refreshingSchedules = false
+            }
+        }
+        scheduleAlarmSync()
+        if (newlyLocked.isNotEmpty()) {
+            LockStateTracker.notifyLocked(newlyLocked)
+            listeners.forEach { it.onLocked(context, newlyLocked) }
+        }
+        listeners.forEach { it.onVaultChanged(context) }
+    }
+
+    /** Synchronizes the next profile-schedule boundary alarm off the main thread in serialized order. */
+    private fun scheduleAlarmSync() {
+        io.execute {
+            ProfileScheduleController.sync(context, _profilesFlow.value, scheduleClock())
+        }
+    }
 
     // ---------------------------------------------------------------------------------------
     // Locking apps and profiles
@@ -302,14 +427,16 @@ class SecurityVault private constructor(private val context: Context) {
             _profilesFlow.value = cleanProfiles
             _selectedAppsFlow.value = clean
             _lockedAppsFlow.value = locked
-            rebuildProfileTimeouts()
+            rebuildProfileIndexes()
             persisted = persist()
         }
+        scheduleAlarmSync()
         if (newlyLocked.isNotEmpty()) {
             LockStateTracker.notifyLocked(newlyLocked)
             listeners.forEach { it.onLocked(context, newlyLocked) }
         }
         if (newlySelected.isNotEmpty()) listeners.forEach { it.onSelected(context, newlySelected) }
+        listeners.forEach { it.onVaultChanged(context) }
         return persisted
     }
 
@@ -363,23 +490,35 @@ class SecurityVault private constructor(private val context: Context) {
     }
 
     /** A new profile follows the default re-lock delay in Settings unless given its own [timeoutMode]. */
-    fun createProfile(name: String, iconKey: String, timeoutMode: LockTimeoutMode? = null): SecurityProfile {
+    fun createProfile(
+        name: String,
+        iconKey: String,
+        timeoutMode: LockTimeoutMode? = null,
+        accent: ProfileAccent = ProfileAccent.DEFAULT
+    ): SecurityProfile {
         val profile = SecurityProfile(
             id = "$PROFILE_ID_PREFIX${UUID.randomUUID()}",
             name = AppText.cleanLabel(name, MAX_PROFILE_NAME).ifBlank { context.getString(R.string.profile_default_name) },
             iconKey = AppText.cleanLabel(iconKey, MAX_ICON_KEY).ifBlank { "shield" },
-            timeoutMode = timeoutMode
+            timeoutMode = timeoutMode,
+            accent = accent
         )
         mutate { _, profiles -> profiles += profile }
         return profile
     }
 
-    fun updateProfileDetails(profileId: String, name: String? = null, iconKey: String? = null) {
+    fun updateProfileDetails(
+        profileId: String,
+        name: String? = null,
+        iconKey: String? = null,
+        accent: ProfileAccent? = null
+    ) {
         mutate { _, profiles ->
             profiles.update(profileId) { p ->
                 p.copy(
                     name = name?.let { AppText.cleanLabel(it, MAX_PROFILE_NAME) }?.ifBlank { null } ?: p.name,
-                    iconKey = iconKey?.let { AppText.cleanLabel(it, MAX_ICON_KEY) }?.ifBlank { null } ?: p.iconKey
+                    iconKey = iconKey?.let { AppText.cleanLabel(it, MAX_ICON_KEY) }?.ifBlank { null } ?: p.iconKey,
+                    accent = accent ?: p.accent
                 )
             }
         }
@@ -388,6 +527,16 @@ class SecurityVault private constructor(private val context: Context) {
     /** Gives a profile its own re-lock delay, or with null, has it follow the default in Settings. */
     fun setProfileTimeout(profileId: String, timeoutMode: LockTimeoutMode?) {
         mutate { _, profiles -> profiles.update(profileId) { it.copy(timeoutMode = timeoutMode) } }
+    }
+
+    /** Gives a profile its own authentication policy, or with null, has it follow Settings. */
+    fun setProfileAuthPolicy(profileId: String, authPolicy: ProfileAuthPolicy?) {
+        mutate { _, profiles -> profiles.update(profileId) { it.copy(authPolicy = authPolicy) } }
+    }
+
+    /** Sets or clears an offline schedule on a profile. */
+    fun setProfileSchedule(profileId: String, schedule: ProfileSchedule?) {
+        mutate { _, profiles -> profiles.update(profileId) { it.copy(schedule = schedule) } }
     }
 
     /** A deleted profile, where it was in the list, and which of its apps were switched on: what an undo needs. */
@@ -455,6 +604,7 @@ class SecurityVault private constructor(private val context: Context) {
             .put("selfProtection", _accessibilitySelfProtectionFlow.value)
             .put("autoSort", _autoSortProfilesFlow.value)
             .put("keyguardCamera", _keyguardCameraFlow.value)
+            .put("discreetCover", _discreetCoverFlow.value)
             .put("autoSortExcluded", JSONArray(autoSortExcluded.sorted()))
             // The two switches kept beside the vault: their choices, not what they recorded.
             .put("unlockAttemptAlerts", UnlockAttempts.enabled.value)
@@ -465,12 +615,8 @@ class SecurityVault private constructor(private val context: Context) {
             .put("diagnosticLog", DiagnosticLog.isEnabled())
     }
 
-    /**
-     * Replaces app switches, profiles and preferences with a backup's ([exportState]). Throws
-     * [IllegalArgumentException], changing nothing, if it isn't shaped like one; odd contents
-     * (repeated profile ids, things that aren't package names) are repaired as on [load].
-     */
-    fun restoreState(state: JSONObject) {
+    /** Parses and sanitizes backup [state] into (selected, profiles, excluded) without mutating the vault. */
+    private fun parseBackupState(state: JSONObject): Triple<Set<String>, List<SecurityProfile>, Set<String>> {
         fun strings(key: String): Set<String> {
             val array = state.optJSONArray(key) ?: return emptySet()
             val limit = minOf(array.length(), MAX_PACKAGES * 2)
@@ -481,7 +627,7 @@ class SecurityVault private constructor(private val context: Context) {
                 }
             }
         }
-        val profiles = state.optJSONArray("profiles")?.let { array ->
+        val rawProfiles = state.optJSONArray("profiles")?.let { array ->
             val limit = minOf(array.length(), MAX_PROFILES * 4)
             List(limit) { i ->
                 try {
@@ -493,35 +639,132 @@ class SecurityVault private constructor(private val context: Context) {
                 }
             }
         } ?: throw IllegalArgumentException("No profiles in backup")
-        val selected = validPackages(strings("selected"))
+        val selected = PasswordManager.expand(validPackages(strings("selected")))
         val excluded = PasswordManager.expand(validPackages(strings("autoSortExcluded")))
+        val cleanProfs = cleanProfiles(sanitizeProfiles(rawProfiles)).let {
+            if (state.optInt("modelVersion", 2) < 3) followSettings(it) else it
+        }
+        return Triple(selected, cleanProfs, excluded)
+    }
+
+    /**
+     * Merges [incoming] profiles into [existing], strictly preserving existing profile assignments
+     * and existing standalone locks (never hijacking apps from custom profiles or pulling currently
+     * standalone-locked apps into disabled or schedule-inactive incoming profiles).
+     */
+    private fun mergeProfiles(
+        existing: List<SecurityProfile>,
+        existingSelected: Set<String>,
+        incoming: List<SecurityProfile>
+    ): List<SecurityProfile> {
+        val now = scheduleClock()
+        val existingAssigned = existing.flatMapTo(HashSet()) { it.packages }
+        val standaloneSelected = existingSelected - existingAssigned
+        val claimed = HashSet<String>(existingAssigned)
+        val merged = existing.toMutableList()
+        for (inc in incoming) {
+            val idx = merged.indexOfFirst { it.id == inc.id || it.name.equals(inc.name, ignoreCase = true) }
+            if (idx >= 0) {
+                val cur = merged[idx]
+                val effective = cur.isEffectivelyEnabled(now)
+                val toAdd = inc.packages.filterTo(HashSet()) { pkg ->
+                    pkg !in claimed && (effective || pkg !in standaloneSelected)
+                }
+                claimed += toAdd
+                merged[idx] = cur.copy(
+                    packages = cur.packages + toAdd,
+                    timeoutMode = cur.timeoutMode ?: inc.timeoutMode,
+                    authPolicy = cur.authPolicy ?: inc.authPolicy,
+                    schedule = cur.schedule ?: inc.schedule
+                )
+            } else if (merged.size < MAX_PROFILES) {
+                val effective = inc.isEffectivelyEnabled(now)
+                val toAdd = inc.packages.filterTo(HashSet()) { pkg ->
+                    pkg !in claimed && (effective || pkg !in standaloneSelected)
+                }
+                claimed += toAdd
+                merged += inc.copy(packages = toAdd)
+            }
+        }
+        return cleanProfiles(merged)
+    }
+
+    /** Computes a non-destructive dry-run preview of restoring [state] in Replace or Merge mode. */
+    fun planRestore(state: JSONObject, installedPackages: Set<String> = emptySet(), merge: Boolean = false): RestorePreview {
+        val (incomingSelected, incomingProfiles, _) = parseBackupState(state)
+        return synchronized(lock) {
+            val curSelected = _selectedAppsFlow.value
+            val curProfiles = _profilesFlow.value
+            val curLocked = _lockedAppsFlow.value
+            val nextSelected = if (merge) PasswordManager.expand(curSelected + incomingSelected) else incomingSelected
+            val nextProfiles = if (merge) mergeProfiles(curProfiles, curSelected, incomingProfiles) else incomingProfiles
+            val nextLocked = effectiveLocks(nextSelected, nextProfiles)
+            val addedLocks = nextLocked - curLocked
+            val removedLocks = curLocked - nextLocked
+            val curById = curProfiles.associateBy { it.id }
+            val nextById = nextProfiles.associateBy { it.id }
+            val affectedProfiles = (curById.keys + nextById.keys).count { id -> curById[id] != nextById[id] }
+            val uninstalled = if (installedPackages.isEmpty()) 0 else incomingSelected.count { pkg ->
+                pkg !in PasswordManager.ALIASES && pkg !in installedPackages
+            }
+            val settingsChanged = if (merge) {
+                false
+            } else {
+                LockTimeoutMode.fromName(state.optString("defaultTimeout")) != _timeoutModeFlow.value ||
+                    state.optBoolean("biometricOnly", _biometricOnlyFlow.value) != _biometricOnlyFlow.value ||
+                    state.optBoolean("autoSort", true) != _autoSortProfilesFlow.value ||
+                    state.optBoolean("keyguardCamera", _keyguardCameraFlow.value) != _keyguardCameraFlow.value ||
+                    state.optBoolean("discreetCover", _discreetCoverFlow.value) != _discreetCoverFlow.value
+            }
+            RestorePreview(addedLocks, removedLocks, affectedProfiles, uninstalled, settingsChanged)
+        }
+    }
+
+    /**
+     * Replaces (or, when [merge] is true, merges) app switches, profiles and preferences with a
+     * backup's ([exportState]). Throws [IllegalArgumentException], changing nothing, if it isn't
+     * shaped like one; odd contents (repeated profile ids, things that aren't package names) are
+     * repaired as on [load].
+     */
+    fun restoreState(state: JSONObject, merge: Boolean = false) {
+        val (selected, incomingProfiles, excluded) = parseBackupState(state)
         val selfProtection = state.optBoolean("selfProtection", false) && selfProtectionAvailable
         val saved = mutate { sel, profs ->
-            sel.clear()
-            sel += selected
-            profs.clear()
-            // A backup from before profiles followed Settings: its untouched built-in profiles do now.
-            profs += sanitizeProfiles(profiles).let { if (state.optInt("modelVersion", 2) < 3) followSettings(it) else it }
-            autoSortExcluded = excluded
-            _timeoutModeFlow.value = LockTimeoutMode.fromName(state.optString("defaultTimeout"))
-            _biometricOnlyFlow.value = state.optBoolean("biometricOnly", _biometricOnlyFlow.value)
-            _accessibilitySelfProtectionFlow.value = selfProtection
-            _autoSortProfilesFlow.value = state.optBoolean("autoSort", true)
-            // Older backups don't say: what's set on this phone stays.
-            _keyguardCameraFlow.value = state.optBoolean("keyguardCamera", _keyguardCameraFlow.value)
+            if (merge) {
+                val merged = mergeProfiles(profs, sel.toSet(), incomingProfiles)
+                sel += selected
+                profs.clear()
+                profs += merged
+                autoSortExcluded = autoSortExcluded - selected
+            } else {
+                sel.clear()
+                sel += selected
+                profs.clear()
+                profs += incomingProfiles
+                autoSortExcluded = excluded
+                _timeoutModeFlow.value = LockTimeoutMode.fromName(state.optString("defaultTimeout"))
+                _biometricOnlyFlow.value = state.optBoolean("biometricOnly", _biometricOnlyFlow.value)
+                _accessibilitySelfProtectionFlow.value = selfProtection
+                _autoSortProfilesFlow.value = state.optBoolean("autoSort", true)
+                // Older backups don't say: what's set on this phone stays.
+                _keyguardCameraFlow.value = state.optBoolean("keyguardCamera", _keyguardCameraFlow.value)
+                _discreetCoverFlow.value = state.optBoolean("discreetCover", _discreetCoverFlow.value)
+            }
             _bulkMutationVersion.value = _bulkMutationVersion.value + 1
         }
-        // As its own switch would.
-        if (!selfProtection) LockStateTracker.clearSelfProtection()
-        // Older backups don't say: what's set on this phone stays. Records here are never deleted by a restore.
-        if (state.has("unlockAttemptAlerts") && state.optBoolean("unlockAttemptAlertsChosen", true)) UnlockAttempts.setEnabled(context, state.optBoolean("unlockAttemptAlerts"), keepRecords = true)
-        if (state.has("screenLockUnlocks")) UnlockAttempts.setScreenLockUnlocks(context, state.optBoolean("screenLockUnlocks"))
-        if (state.has("newAppOffers")) NewAppSuggestions.setEnabled(context, state.optBoolean("newAppOffers"))
-        // The backup says afresh what's locked: apps uninstalled before it aren't locked again on a reinstall.
-        ReinstallMemory.forget(context)
-        DiagnosticLog.log("Settings restored from a backup")
+        if (!merge) {
+            // As its own switch would.
+            if (!selfProtection) LockStateTracker.clearSelfProtection()
+            // Older backups don't say: what's set on this phone stays. Records here are never deleted by a restore.
+            if (state.has("unlockAttemptAlerts") && state.optBoolean("unlockAttemptAlertsChosen", true)) UnlockAttempts.setEnabled(context, state.optBoolean("unlockAttemptAlerts"), keepRecords = true)
+            if (state.has("screenLockUnlocks")) UnlockAttempts.setScreenLockUnlocks(context, state.optBoolean("screenLockUnlocks"))
+            if (state.has("newAppOffers")) NewAppSuggestions.setEnabled(context, state.optBoolean("newAppOffers"))
+            // The backup says afresh what's locked: apps uninstalled before it aren't locked again on a reinstall.
+            ReinstallMemory.forget(context)
+        }
+        DiagnosticLog.log(if (merge) "Settings merged from a backup" else "Settings restored from a backup")
         // Last, so a log switched off by the restore isn't left holding that line.
-        if (state.has("diagnosticLog") && state.optBoolean("diagnosticLog") != DiagnosticLog.isEnabled()) {
+        if (!merge && state.has("diagnosticLog") && state.optBoolean("diagnosticLog") != DiagnosticLog.isEnabled()) {
             DiagnosticLog.setEnabled(context, state.optBoolean("diagnosticLog"))
         }
         // "Restored" only once it's on disk (a restore already runs off the main thread).
@@ -560,80 +803,28 @@ class SecurityVault private constructor(private val context: Context) {
         }
     }
 
-    /** Which built-in profile (by id) each of [apps] that auto-sort may place goes in, given [profiles]. */
     private fun autoSortPlacements(
         apps: List<Pair<String, AppCategory>>,
         profiles: List<SecurityProfile>,
         selected: Set<String>
-    ): Map<String, Set<String>> {
-        val profileIds = profiles.mapTo(HashSet()) { it.id }
-        val offIds = profiles.filterNot { it.enabled }.mapTo(HashSet()) { it.id }
-        val assigned = profiles.flatMapTo(HashSet()) { it.packages }
-        val excluded = autoSortExcluded
-        val placements = HashMap<String, MutableSet<String>>()
-        for ((pkg, category) in apps) {
-            if (pkg == context.packageName) continue
-            val aliases = PasswordManager.aliasesOf(pkg)
-            if (aliases.any { it in assigned || it in excluded }) continue
-            val target = AppClassifier.presetProfileFor(category)?.takeIf { it in profileIds } ?: continue
-            // Locked by the owner on its own: filing it into a profile that's off would unlock it.
-            if (target in offIds && aliases.any { it in selected }) continue
-            placements.getOrPut(target) { HashSet() } += aliases
-            assigned += aliases
-        }
-        return placements
-    }
-
-    /**
-     * Preview of what re-sorting built-in profiles ([planProfileResort]) would change:
-     * - [moves]: apps inside a built-in profile whose category belongs to another built-in profile (`pkg -> targetProfileId`).
-     * - [removals]: apps inside a built-in profile that the classifier says are everyday utilities/general apps.
-     * - [additions]: apps outside any profile (and not manually excluded) that auto-sort would now file (`pkg -> targetProfileId`).
-     *
-     * Custom profiles and standalone manually locked apps are never touched.
-     */
-    data class ProfileResortPlan(
-        val moves: List<Pair<String, String>>,
-        val removals: Set<String>,
-        val additions: List<Pair<String, String>>
-    ) {
-        val isEmpty: Boolean get() = moves.isEmpty() && removals.isEmpty() && additions.isEmpty()
-        val totalChanges: Int get() = moves.size + removals.size + additions.size
-    }
+    ): Map<String, Set<String>> = ProfileOrganizer.autoSortPlacements(
+        ownPackage = context.packageName,
+        apps = apps,
+        profiles = profiles,
+        selected = selected,
+        excluded = autoSortExcluded
+    )
 
     /** Computes a non-destructive preview of how [apps] should be re-organized across built-in profiles. */
     fun planProfileResort(apps: List<Pair<String, AppCategory>>): ProfileResortPlan = synchronized(lock) {
-        val profiles = _profilesFlow.value
-        val selected = _selectedAppsFlow.value
-        val presetIds = profiles.filter { it.id in SecurityProfile.PRESET_IDS }.mapTo(HashSet()) { it.id }
-        val offIds = profiles.filterNot { it.enabled }.mapTo(HashSet()) { it.id }
-        val excluded = autoSortExcluded
-        val autoSortOn = _autoSortProfilesFlow.value
-        val seen = HashSet<String>()
-        val moves = ArrayList<Pair<String, String>>()
-        val removals = LinkedHashSet<String>()
-        val additions = ArrayList<Pair<String, String>>()
-        for ((pkg, category) in apps) {
-            if (pkg == context.packageName) continue
-            val aliases = PasswordManager.aliasesOf(pkg)
-            if (aliases.any { !seen.add(it) }) continue
-            val current = profiles.firstOrNull { p -> aliases.any { it in p.packages } }
-            val desired = AppClassifier.presetProfileFor(category)?.takeIf { it in presetIds }
-            if (current != null) {
-                // Leave user-created custom profiles completely untouched.
-                if (current.id !in SecurityProfile.PRESET_IDS) continue
-                if (desired == current.id) continue
-                if (desired != null) {
-                    moves += pkg to desired
-                } else {
-                    removals += pkg
-                }
-            } else if (autoSortOn && desired != null && aliases.none { it in excluded }) {
-                if (desired in offIds && aliases.any { it in selected }) continue
-                additions += pkg to desired
-            }
-        }
-        ProfileResortPlan(moves, removals, additions)
+        ProfileOrganizer.planProfileResort(
+            ownPackage = context.packageName,
+            apps = apps,
+            profiles = _profilesFlow.value,
+            selected = _selectedAppsFlow.value,
+            excluded = autoSortExcluded,
+            autoSortOn = _autoSortProfilesFlow.value
+        )
     }
 
     /** True if applying [plan] would unlock any currently locked app (requires owner confirmation). */
@@ -686,40 +877,35 @@ class SecurityVault private constructor(private val context: Context) {
 
     /** Pauses protection, for [durationMillis] or until resumed when null. */
     fun pauseProtection(durationMillis: Long?): Boolean {
-        val bounded = durationMillis?.coerceIn(MIN_PAUSE_MS, MAX_PAUSE_MS)
+        val bounded = durationMillis?.coerceIn(PauseController.MIN_PAUSE_MS, PauseController.MAX_PAUSE_MS)
         DiagnosticLog.log(if (bounded == null) "Protection paused until turned back on" else "Protection paused for ${logDuration(bounded)}")
         synchronized(lock) {
             _globalLockEnabledFlow.value = false
             _pausedUntilFlow.value = bounded?.let { System.currentTimeMillis() + it } ?: 0L
             pausedUntilElapsed = bounded?.let { SystemClock.elapsedRealtime() + it } ?: 0L
             pauseDurationMs = bounded ?: 0L
-            schedulePauseExpiry(bounded ?: 0L)
-            persist()
+            pauseController.schedule(bounded ?: 0L)
+            persist(markChangedSinceBackup = false)
         }
-        listeners.forEach { it.onPaused() }
+        listeners.forEach {
+            it.onPaused()
+            it.onVaultChanged(context)
+        }
         return true
     }
 
     fun resumeProtection() {
         synchronized(lock) {
-            pauseExpiryJob?.cancel()
-            pauseExpiryJob = null
+            pauseController.cancel()
             _globalLockEnabledFlow.value = true
             _pausedUntilFlow.value = 0L
             pausedUntilElapsed = 0L
             pauseDurationMs = 0L
-            persist()
+            persist(markChangedSinceBackup = false)
         }
         // Nothing unlocked during the pause carries over.
         LockStateTracker.lockAll(includeOwnApp = false, reason = "protection resumed")
-    }
-
-    private fun schedulePauseExpiry(durationMillis: Long) {
-        pauseExpiryJob?.cancel()
-        pauseExpiryJob = if (durationMillis <= 0L) null else mainScope.launch {
-            delay(durationMillis)
-            if (!_globalLockEnabledFlow.value) isProtectionActive()
-        }
+        listeners.forEach { it.onVaultChanged(context) }
     }
 
     fun setTimeoutMode(mode: LockTimeoutMode) = setPreference { _timeoutModeFlow.value = mode }
@@ -750,6 +936,7 @@ class SecurityVault private constructor(private val context: Context) {
             change()
             persist()
         }
+        listeners.forEach { it.onVaultChanged(context) }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -762,14 +949,27 @@ class SecurityVault private constructor(private val context: Context) {
         return profiles.map { p -> p.copy(packages = PasswordManager.expand(p.packages).filterTo(HashSet()) { seen.add(it) }) }
     }
 
-    /** Switched-on apps whose profile, if they have one, is on. */
+    /** Switched-on apps whose profile, if they have one, is on and within its offline schedule. */
     private fun effectiveLocks(selected: Set<String>, profiles: List<SecurityProfile>): Set<String> {
-        val off = profiles.filterNot { it.enabled }.flatMapTo(HashSet()) { it.packages }
+        val now = scheduleClock()
+        val off = profiles.filterNot { it.isEffectivelyEnabled(now) }.flatMapTo(HashSet()) { it.packages }
         return selected.filterTo(HashSet()) { it !in off }
     }
 
-    private fun rebuildProfileTimeouts() {
-        profileTimeouts = buildMap { for (p in _profilesFlow.value) p.timeoutMode?.let { mode -> for (pkg in p.packages) put(pkg, mode) } }
+    private fun rebuildProfileIndexes() {
+        val profiles = _profilesFlow.value
+        val now = scheduleClock()
+        profileTimeouts = buildMap { for (p in profiles) p.timeoutMode?.let { mode -> for (pkg in p.packages) put(pkg, mode) } }
+        profileAuthPolicies = buildMap { for (p in profiles) p.authPolicy?.let { pol -> for (pkg in p.packages) put(pkg, pol) } }
+        hasScheduledProfiles = profiles.any { it.enabled && it.schedule?.enabled == true }
+        nextScheduleBoundaryMs = if (!hasScheduledProfiles) {
+            Long.MAX_VALUE
+        } else {
+            profiles.asSequence()
+                .filter { it.enabled && it.schedule?.enabled == true }
+                .mapNotNull { it.schedule?.nextBoundaryMillis(now) }
+                .minOrNull() ?: Long.MAX_VALUE
+        }
     }
 
     /**
@@ -823,7 +1023,7 @@ class SecurityVault private constructor(private val context: Context) {
         _selectedAppsFlow.value = selected
         _lockedAppsFlow.value = effectiveLocks(selected, clean)
         autoSortExcluded = PasswordManager.expand(validPackages(prefs.getStringSet(KEY_AUTO_SORT_EXCLUDED, emptySet()).orEmpty()))
-        rebuildProfileTimeouts()
+        rebuildProfileIndexes()
 
         // Corrupted profile JSON could have lost a strict profile's IMMEDIATE re-lock: fail closed.
         _timeoutModeFlow.value = if (profilesCorrupted) LockTimeoutMode.IMMEDIATE else LockTimeoutMode.fromName(prefs.getString(KEY_TIMEOUT, null))
@@ -836,17 +1036,67 @@ class SecurityVault private constructor(private val context: Context) {
         // Never asked for before: on for a new setup; set up already, kept as it was (covered), so
         // nothing is less locked after an update without the owner choosing it.
         _keyguardCameraFlow.value = prefs.getBoolean(KEY_KEYGUARD_CAMERA, !_setupCompletedFlow.value)
+        _discreetCoverFlow.value = prefs.getBoolean(KEY_DISCREET_COVER, false)
+        _lastBackupAtFlow.value = prefs.getLong(KEY_LAST_BACKUP_AT, 0L)
+        _changedSinceBackupFlow.value = prefs.getBoolean(KEY_CHANGED_SINCE_BACKUP, false)
 
-        // A timed pause survives a restart only while its time is left.
-        val enabled = prefs.getBoolean(KEY_GLOBAL, true)
-        val pausedWall = prefs.getLong(KEY_PAUSED_UNTIL, 0L)
+        // Always verify hardware Keystore HMAC when persisted preferences exist: a genuine v<=3
+        // upgrade or fresh install has no Keystore key yet (returns UNAVAILABLE), whereas a v4+
+        // vault whose lock_model_version was downgraded or profiles/MAC stripped still has its
+        // Keystore key and fails closed as TAMPERED.
+        var tampered = false
+        if (prefs.all.isNotEmpty()) {
+            val payload = VaultIntegrity.canonicalPayload(
+                selected = prefs.getStringSet(KEY_LOCKED, emptySet()).orEmpty(),
+                profilesJson = rawProfiles.orEmpty(),
+                globalEnabled = prefs.getBoolean(KEY_GLOBAL, true),
+                timeoutMode = prefs.getString(KEY_TIMEOUT, LockTimeoutMode.IMMEDIATE.name) ?: LockTimeoutMode.IMMEDIATE.name,
+                biometricOnly = _biometricOnlyFlow.value,
+                selfProtection = prefs.getBoolean(KEY_SELF_PROTECTION, false),
+                autoSort = _autoSortProfilesFlow.value,
+                keyguardCamera = _keyguardCameraFlow.value,
+                discreetCover = _discreetCoverFlow.value
+            )
+            if (VaultIntegrity.verify(payload, prefs.getString(KEY_INTEGRITY_MAC, null)) == VaultIntegrity.Verification.TAMPERED) {
+                tampered = true
+                // Fail closed across every profile and global setting so tampered disabled profiles,
+                // schedules, or grace periods cannot weaken locks or get silently re-signed.
+                val tightened = clean.map { it.copy(enabled = true, timeoutMode = null, schedule = null) }
+                _profilesFlow.value = tightened
+                _lockedAppsFlow.value = effectiveLocks(selected, tightened)
+                rebuildProfileIndexes()
+                _timeoutModeFlow.value = LockTimeoutMode.IMMEDIATE
+                _globalLockEnabledFlow.value = true
+                _keyguardCameraFlow.value = false
+                DiagnosticLog.log("Vault integrity check failed; failing closed to immediate re-lock")
+                io.execute {
+                    bestEffort {
+                        ProtectionGaps.recordEvent(
+                            context,
+                            ProtectionGaps.Kind.CHANGED_WITH_SCREEN_LOCK,
+                            ProtectionGaps.Change.VAULT_TAMPERED.encode()
+                        )
+                    }
+                }
+            }
+        }
+
+        // A timed pause survives a restart only while its time is left (ignored if vault tampered).
+        val enabled = tampered || prefs.getBoolean(KEY_GLOBAL, true)
+        val pausedWall = if (tampered) 0L else prefs.getLong(KEY_PAUSED_UNTIL, 0L)
         var pauseExpired = false
         var pauseRestored = false
         when {
             enabled -> _globalLockEnabledFlow.value = true
             pausedWall == 0L -> _globalLockEnabledFlow.value = false // paused until turned back on
             else -> {
-                val left = restoredPauseLeft(pausedWall)
+                val left = PauseController.restoredPauseLeft(
+                    pausedWall = pausedWall,
+                    storedDuration = prefs.getLong(KEY_PAUSE_DURATION, 0L),
+                    storedElapsedEnd = prefs.getLong(KEY_PAUSED_UNTIL_ELAPSED, 0L),
+                    storedBoot = prefs.getInt(KEY_PAUSED_BOOT, -1),
+                    currentBoot = bootCount
+                )
                 if (left <= 0L) {
                     _globalLockEnabledFlow.value = true
                     pauseExpired = true
@@ -855,39 +1105,29 @@ class SecurityVault private constructor(private val context: Context) {
                     _pausedUntilFlow.value = System.currentTimeMillis() + left
                     pausedUntilElapsed = SystemClock.elapsedRealtime() + left
                     pauseDurationMs = prefs.getLong(KEY_PAUSE_DURATION, 0L)
-                    schedulePauseExpiry(left)
+                    pauseController.schedule(left)
                     // Saved with this boot's monotonic end, so a later restart in it is exact
                     // rather than trusting the wall clock again.
                     pauseRestored = true
                 }
             }
         }
+        scheduleAlarmSync()
         // Only now is everything read: saving any earlier would write defaults over the owner's
         // settings (setup, self-protection, re-lock delay, auto-sort and its exclusions).
-        if (migrating || profilesCorrupted || pauseExpired || pauseRestored || clean != stored) persist()
-    }
-
-    /**
-     * How much of a stored timed pause is left. Within the same boot the monotonic end is exact.
-     * After a reboot only the wall clock is left, which can lie (set back while paused), so the
-     * pause never runs longer than it was chosen for, nor [MAX_RESTORED_PAUSE_MS].
-     */
-    private fun restoredPauseLeft(pausedWall: Long): Long {
-        val chosen = prefs.getLong(KEY_PAUSE_DURATION, 0L).takeIf { it > 0L } ?: MAX_RESTORED_PAUSE_MS
-        val elapsedEnd = prefs.getLong(KEY_PAUSED_UNTIL_ELAPSED, 0L)
-        if (bootCount >= 0 && elapsedEnd > 0L && prefs.getInt(KEY_PAUSED_BOOT, -1) == bootCount) {
-            // Capped too: should the boot count not move on a reboot, an end from the last boot's
-            // clock could be hours away on this one's.
-            return minOf(elapsedEnd - SystemClock.elapsedRealtime(), chosen)
+        if (migrating || profilesCorrupted || tampered || pauseExpired || pauseRestored || clean != stored) {
+            persist(markChangedSinceBackup = false)
         }
-        return minOf(pausedWall - System.currentTimeMillis(), chosen, MAX_RESTORED_PAUSE_MS)
     }
 
     /**
      * Snapshot now, write on the vault's own thread: committed there, so once it has run the
      * change is on disk. The returned future completes then.
      */
-    private fun persist(): Future<*> {
+    private fun persist(markChangedSinceBackup: Boolean = true): Future<*> {
+        if (markChangedSinceBackup && _lastBackupAtFlow.value > 0L) {
+            _changedSinceBackupFlow.value = true
+        }
         val selected = _selectedAppsFlow.value
         val excluded = autoSortExcluded
         val profilesJson = JSONArray().apply { _profilesFlow.value.forEach { put(it.toJson()) } }.toString()
@@ -901,7 +1141,23 @@ class SecurityVault private constructor(private val context: Context) {
         val setup = _setupCompletedFlow.value
         val autoSort = _autoSortProfilesFlow.value
         val keyguardCamera = _keyguardCameraFlow.value
+        val discreetCover = _discreetCoverFlow.value
+        val lastBackupAt = _lastBackupAtFlow.value
+        val changedSinceBackup = _changedSinceBackupFlow.value
         return io.submit {
+            val mac = VaultIntegrity.sign(
+                VaultIntegrity.canonicalPayload(
+                    selected = selected,
+                    profilesJson = profilesJson,
+                    globalEnabled = global,
+                    timeoutMode = timeout,
+                    biometricOnly = biometricOnly,
+                    selfProtection = selfProtection,
+                    autoSort = autoSort,
+                    keyguardCamera = keyguardCamera,
+                    discreetCover = discreetCover
+                )
+            )
             prefs.edit(commit = true) {
                 putStringSet(KEY_LOCKED, selected)
                 putInt(KEY_MODEL_VERSION, MODEL_VERSION)
@@ -918,6 +1174,10 @@ class SecurityVault private constructor(private val context: Context) {
                 putBoolean(KEY_SETUP_COMPLETED, setup)
                 putBoolean(KEY_AUTO_SORT, autoSort)
                 putBoolean(KEY_KEYGUARD_CAMERA, keyguardCamera)
+                putBoolean(KEY_DISCREET_COVER, discreetCover)
+                putLong(KEY_LAST_BACKUP_AT, lastBackupAt)
+                putBoolean(KEY_CHANGED_SINCE_BACKUP, changedSinceBackup)
+                if (mac != null) putString(KEY_INTEGRITY_MAC, mac) else remove(KEY_INTEGRITY_MAC)
             }
         }
     }

@@ -56,13 +56,27 @@ object UnlockMethods {
 
     /** Pure decision when the caller already read [biometricOnly], [passphraseSet], and [strongBiometric] off the main thread. */
     @StringRes
-    fun asksForRes(biometricOnly: Boolean, passphraseSet: Boolean, strongBiometric: Boolean): Int {
-        val passphrase = biometricOnly && passphraseSet
+    fun asksForRes(
+        biometricOnly: Boolean,
+        passphraseSet: Boolean,
+        strongBiometric: Boolean,
+        authPolicy: com.android.BioKey.core.data.ProfileAuthPolicy? = null
+    ): Int {
+        if (authPolicy == com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE && passphraseSet && strongBiometric) {
+            return R.string.unlock_asks_biometric_and_passphrase
+        }
+        val effectiveOnly = when (authPolicy) {
+            com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> false
+            com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_ONLY,
+            com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE -> true
+            null -> biometricOnly
+        }
+        val passphrase = effectiveOnly && passphraseSet
         return when {
             passphrase && strongBiometric -> R.string.unlock_asks_biometric_or_passphrase
             passphrase -> R.string.unlock_asks_passphrase
             // With none that can be used and no passphrase, the screen lock is let in (and that is recorded).
-            biometricOnly && strongBiometric -> R.string.unlock_asks_biometric
+            effectiveOnly && strongBiometric -> R.string.unlock_asks_biometric
             else -> R.string.unlock_asks_any
         }
     }

@@ -35,8 +35,8 @@ android {
         applicationId = "com.nbdesigns.biokey"
         minSdk = 31
         targetSdk = 37
-        versionCode = 25
-        versionName = "2.0.4"
+        versionCode = 26
+        versionName = "2.1.0"
     }
 
     // BioKey ships English strings only; strip 85+ unused AndroidX locale tables from resources.arsc.
@@ -119,10 +119,11 @@ android {
         )
         val testSet = providers.gradleProperty("biokey.tests").getOrElse("all")
         require(testSet in setOf("all", "gantlet", "others")) { "biokey.tests is all, gantlet or others, not $testSet" }
-        // The design screenshots (DesignScreenshotTest) are recorded for review, never compared, and
-        // render every screen, which is slow: they run only when asked for, with
-        // -Pbiokey.screenshots=true (CI does, and keeps the PNGs from app/build/screenshots).
+        // The design screenshots (DesignScreenshotTest) are slow and run only when requested:
+        // -Pbiokey.screenshots=true records PNGs into app/build/screenshots for review;
+        // -Pbiokey.screenshots.verify=true verifies rendered screens against recorded references.
         val screenshots = providers.gradleProperty("biokey.screenshots").map { it.toBoolean() }.getOrElse(false)
+        val screenshotsVerify = providers.gradleProperty("biokey.screenshots.verify").map { it.toBoolean() }.getOrElse(false)
         val gantletResults = layout.buildDirectory.dir("test-results/gantlet")
         val gantletReport = layout.buildDirectory.dir("reports/tests/gantlet")
 
@@ -142,10 +143,17 @@ android {
             test.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED")
             test.maxHeapSize = "2g"
 
-            if (screenshots) {
-                test.systemProperty("roborazzi.test.record", "true")
-            } else {
-                test.filter.excludeTestsMatching("com.android.BioKey.DesignScreenshotTest")
+            when {
+                screenshotsVerify -> {
+                    test.systemProperty("roborazzi.test.verify", "true")
+                    test.systemProperty("roborazzi.test.compare", "true")
+                }
+                screenshots -> {
+                    test.systemProperty("roborazzi.test.record", "true")
+                }
+                else -> {
+                    test.filter.excludeTestsMatching("com.android.BioKey.DesignScreenshotTest")
+                }
             }
 
             when (testSet) {

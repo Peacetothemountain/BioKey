@@ -41,13 +41,10 @@ import org.robolectric.annotation.Config
 class MessagesTest {
 
     @get:Rule
-    val rule = createComposeRule()
+    val isolation = ComposeTestIsolationRule()
 
-    @Before
-    @After
-    fun resetMessages() {
-        BioKeyMessages.resetForTests()
-    }
+    @get:Rule
+    val rule = createComposeRule()
 
     /** BioKey's screen, started and stopped by the test. */
     private val screen = object : LifecycleOwner {

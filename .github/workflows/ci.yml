@@ -96,10 +96,11 @@ jobs:
 
       - name: Device and emulator gantlet tools still run
         run: |
-          python3 -m py_compile tools/device_gantlet.py tools/emulator_gantlet.py tools/engine_cost.py
+          python3 -m py_compile tools/device_gantlet.py tools/emulator_gantlet.py tools/engine_cost.py tools/verify_release.py
           python3 tools/device_gantlet.py --help > /dev/null
           python3 tools/emulator_gantlet.py --help > /dev/null
           python3 tools/engine_cost.py --help > /dev/null
+          python3 tools/verify_release.py --check-strings --check-manifest
           ./gradlew -p tools/gantlet-targets assembleDebug --stacktrace
 
       # The rest of the unit tests (the gantlet's already passed, so they're left out) and the

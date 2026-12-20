@@ -22,6 +22,7 @@ import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.data.OldBuildLeftovers
 import com.android.BioKey.core.security.AlsoLockedByAndroid
 import com.android.BioKey.core.security.BiometricEnrollment
+import com.android.BioKey.core.security.HandoffMode
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.NewAppSuggestions
 import com.android.BioKey.core.security.OwnerPassphrase
@@ -37,16 +38,25 @@ import com.android.BioKey.feature.lock.AppInfoCache
 import com.android.BioKey.feature.lock.BioKeyAccessibilityService
 import com.android.BioKey.feature.lock.LockEngines
 import com.android.BioKey.feature.lock.ScreenReceiver
+import com.android.BioKey.feature.lock.UsageWatchService
 import com.android.BioKey.feature.lock.VaultReactions
 import com.android.BioKey.feature.main.AppIconCache
 import com.android.BioKey.feature.main.AppOrder
+import com.android.BioKey.feature.main.DynamicShortcuts
 import com.android.BioKey.feature.main.InstalledAppsCache
 import com.android.BioKey.feature.main.MainActivity
+import com.android.BioKey.feature.widget.BioKeyWidgetProvider
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import com.android.BioKey.core.bestEffort
 
 class BioKeyApplication : Application() {
@@ -82,6 +92,7 @@ class BioKeyApplication : Application() {
 
     private val credentialInitDone = AtomicBoolean(false)
     private var userUnlockedReceiver: BroadcastReceiver? = null
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun onCreate() {
         super.onCreate()
@@ -95,6 +106,25 @@ class BioKeyApplication : Application() {
         SecurityVault.addListener(VaultReactions)
         // Locked apps' certificates, noted while they're installed: a reinstall is told by them.
         SecurityVault.addListener(ReinstallMemory.VaultListener)
+        SecurityVault.addListener(object : SecurityVault.Listener {
+            override fun onVaultChanged(context: Context) {
+                initExecutor.execute {
+                    BioKeyWidgetProvider.updateAll(context)
+                    DynamicShortcuts.sync(context)
+                }
+            }
+        })
+        val refreshWidget: () -> Unit = { initExecutor.execute { BioKeyWidgetProvider.updateAll(this@BioKeyApplication) } }
+        LockStateTracker.addLockAllListener(refreshWidget)
+        LockStateTracker.addAppUnlockListener { refreshWidget() }
+        LockStateTracker.addAppLockListener { refreshWidget() }
+        appScope.launch {
+            merge(
+                HandoffMode.state.drop(1),
+                BioKeyAccessibilityService.running.drop(1),
+                UsageWatchService.running.drop(1)
+            ).collect { refreshWidget() }
+        }
         ScreenReceiver.register(this)
 
         if (isUserUnlocked()) {
@@ -152,24 +182,32 @@ class BioKeyApplication : Application() {
                 ProtectionAlerts.checkAccessibilityConnects(app)
                 // "Protection paused", for as long as it is.
                 PauseNotice.watch(app)
+                // Keep home-screen widgets and dynamic profile shortcuts in sync.
+                BioKeyWidgetProvider.updateAll(app)
+                DynamicShortcuts.sync(app)
             } catch (e: Exception) {
                 Log.e(TAG, "Error initializing credential-protected components: ${e.javaClass.simpleName}")
             }
         }
         registerPackageChangeReceiver()
         watchAdvancedProtection()
-        // The phone's clock changed: how force stops are read afterwards ([ProtectionGaps.onClockChanged]).
+        // The phone's clock or timezone changed: update force-stop offset and profile schedules.
         ContextCompat.registerReceiver(
             this,
             object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
                     val pending = goAsync()
                     initExecutor.execute {
-                        try { ProtectionGaps.onClockChanged(app) } finally { pending.finish() }
+                        try {
+                            if (intent.action == Intent.ACTION_TIME_CHANGED) ProtectionGaps.onClockChanged(app)
+                            SecurityVault.getInstance(app).refreshSchedules()
+                        } finally {
+                            pending.finish()
+                        }
                     }
                 }
             },
-            IntentFilter(Intent.ACTION_TIME_CHANGED),
+            IntentFilter(Intent.ACTION_TIME_CHANGED).apply { addAction(Intent.ACTION_TIMEZONE_CHANGED) },
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
     }

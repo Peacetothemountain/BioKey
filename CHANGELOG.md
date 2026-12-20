@@ -2,6 +2,28 @@
 
 BioKey’s releases, newest first. The version is the `versionName` in `app/build.gradle.kts`.
 
+## 2.1.0 (20 December 2026)
+
+Version code 26. Per-profile security controls, hand-off lockdown mode, discreet lock covers, hardware-verified vault integrity, Material You home widget, and workflow polish — with zero new permissions and 100% offline operation.
+
+- **Security & privacy upgrades.**
+  - *Discreet lock cover:* optional Settings toggle hides the locked app’s icon, name, launch theme, and accent glow on both the instant shield cover and the biometric prompt.
+  - *Per-profile authentication strength:* profiles can follow Settings, allow biometrics or screen lock, enforce biometric-only, or require two-factor unlock (biometrics followed by BioKey’s passphrase).
+  - *Hardware-backed vault integrity:* vault preferences and lock configurations are signed with an Android Keystore HMAC-SHA256 key; unexpected on-disk tampering fails closed to immediate re-lock and logs a Security activity alert.
+  - *Hand-off (guest) lockdown mode:* start from the status sheet, Quick Settings tile, or launcher shortcut with no authentication to lock every other app immediately (keeping at most the current app open); ending hand-off mode requires authenticating back into BioKey.
+- **Profiles, home & Android integration.**
+  - *Offline profile schedules:* profiles can run on chosen days and hours (including overnight windows) using inexact `AlarmManager.setAndAllowWhileIdle` boundaries — no exact-alarm permission required.
+  - *Expanded profile customization:* six new profile icons (Notes, Shopping, Travel, Cloud, Games, Mail) plus Material You tonal accent roles (`Default`, `Primary`, `Secondary`, `Tertiary`).
+  - *Material You home-screen widget & dynamic shortcuts:* live protection status widget with unlocked-app count (never naming apps) and one-tap re-lock, plus dynamic launcher shortcuts for hand-off mode and top active profiles.
+  - *Double-lock deduplication, home quick filters & work-profile clarity:* home card and resolution sheet when apps are locked by both BioKey and Android App lock, quick filter chips on All apps (*All*, *Locked*, *Unlocked now*, *No profile*, *Double-locked*), and a clear profile-coverage note on work-profile apps.
+- **Settings, backups & diagnostics.**
+  - *Security checkup sheet:* one-screen posture summary in Settings reviewing engine status, biometric-only/passphrase setup, Android Settings lock, alert channels, accessibility shortcut hazards, double-locked overlaps, discreet cover, and backup freshness with one-tap fixes.
+  - *Restore diff preview, merge mode & backup freshness:* restoring an encrypted backup now shows added/removed locks, affected profiles, and uninstalled apps, with a **Replace** vs **Merge** toggle; Settings tracks when locks changed since the last backup.
+  - *Structured diagnostic log & anonymized summary:* search bar and category filter chips (*Locks*, *Unlocks*, *Sessions*, *Security*, *Engine*) in the log viewer plus one-tap copy of an anonymized support summary with zero package names.
+- **Architecture, battery & reliability.**
+  - *Shared lock-decision coordinator & adaptive polling:* unified vault/schedule/hand-off decision checks and phone-lock backoff across Accessibility and Compatibility engines, extracted `ProfileOrganizer` and `PauseController` from `SecurityVault`, and added conservative adaptive polling (`150 ms -> 300 ms -> 500 ms` during steady quiet foreground stretches) in Compatibility mode.
+  - *Release verification & test tooling:* added `tools/verify_release.py` (strings escaping, forbidden-permission, APK signature/mapping gate), Roborazzi verify mode (`-Pbiokey.screenshots.verify=true`), and shared `ComposeTestIsolationRule`.
+
 ## 2.0.4 (28 November 2026)
 
 Version code 25. Material 3 1.5.0 Expressive design update, Compose 1.13, and latest toolchain updates.

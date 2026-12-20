@@ -17,9 +17,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -38,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -50,6 +53,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.android.BioKey.R
 import com.android.BioKey.core.data.LockTimeoutMode
+import com.android.BioKey.core.data.ProfileAccent
+import com.android.BioKey.core.data.ProfileAuthPolicy
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.ui.theme.BioKeySwitch
 import com.android.BioKey.ui.theme.GroupInset
@@ -92,13 +97,26 @@ internal fun ProfileCard(
     onEnabledChange: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onRelock: () -> Unit,
-    onAddApps: () -> Unit
+    onAddApps: () -> Unit,
+    onAuthPolicy: (() -> Unit)? = null,
+    onSchedule: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val cardContainer = when (profile.accent) {
+        ProfileAccent.DEFAULT, ProfileAccent.SECONDARY -> colors.secondaryContainer
+        ProfileAccent.PRIMARY -> colors.primaryContainer
+        ProfileAccent.TERTIARY -> colors.tertiaryContainer
+    }
+    val cardContent = when (profile.accent) {
+        ProfileAccent.DEFAULT, ProfileAccent.SECONDARY -> colors.onSecondaryContainer
+        ProfileAccent.PRIMARY -> colors.onPrimaryContainer
+        ProfileAccent.TERTIARY -> colors.onTertiaryContainer
+    }
     Surface(
         shape = RoundedCornerShape(28.dp),
-        color = colors.secondaryContainer,
-        contentColor = colors.onSecondaryContainer,
+        color = cardContainer,
+        contentColor = cardContent,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = GroupInset, vertical = 8.dp)
@@ -106,7 +124,7 @@ internal fun ProfileCard(
     ) {
         Column(Modifier.padding(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                ProfileBadge(profile.iconKey, 56.dp, active = profile.enabled, onContainer = true)
+                ProfileBadge(profile.iconKey, 56.dp, active = profile.enabled, onContainer = true, accent = profile.accent)
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     // The whole name, as the switch below says it: any allowed name wraps, never cut.
@@ -119,7 +137,11 @@ internal fun ProfileCard(
                     )
                     Text(
                         text = pluralStringResource(R.plurals.home_app_count, appCount, appCount) + SEPARATOR +
-                            if (profile.enabled) stringResource((profile.timeoutMode ?: defaultTimeout).relockPhraseRes).lowercase() else stringResource(R.string.home_off),
+                            when {
+                                !profile.enabled -> stringResource(R.string.home_off)
+                                !profile.isEffectivelyEnabled() -> stringResource(R.string.profile_schedule_inactive_now).lowercase()
+                                else -> stringResource((profile.timeoutMode ?: defaultTimeout).relockPhraseRes).lowercase()
+                            },
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -128,7 +150,7 @@ internal fun ProfileCard(
                     shapes = IconButtonDefaults.shapes(),
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = colors.surface.copy(alpha = 0.45f),
-                        contentColor = colors.onSecondaryContainer
+                        contentColor = cardContent
                     )
                 ) {
                     Icon(Icons.Rounded.Edit, contentDescription = stringResource(R.string.home_profile_edit_description, profile.name))
@@ -140,7 +162,7 @@ internal fun ProfileCard(
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = colors.surface.copy(alpha = 0.42f),
-                contentColor = colors.onSecondaryContainer,
+                contentColor = cardContent,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -177,13 +199,12 @@ internal fun ProfileCard(
                 // Chooses when its apps lock again, not a "lock now": named for the delay. The
                 // second of the pair: outlined, in the card's own colour, so it reads as a button
                 // beside "Add apps" without competing with it.
-                val onCard = colors.onSecondaryContainer
                 OutlinedButton(
                     onClick = onRelock,
                     shapes = ButtonDefaults.shapes(),
                     modifier = modifier,
-                    border = BorderStroke(1.dp, onCard.copy(alpha = 0.5f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = onCard)
+                    border = BorderStroke(1.dp, cardContent.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = cardContent)
                 ) {
                     Icon(Icons.Rounded.LockClock, contentDescription = null, modifier = Modifier.size(18.dp.scaledWithText()))
                     Spacer(Modifier.width(8.dp))
@@ -199,6 +220,45 @@ internal fun ProfileCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     addApps(Modifier.weight(1f))
                     relock(Modifier.weight(1f))
+                }
+            }
+            if (onAuthPolicy != null || onSchedule != null) {
+                Spacer(Modifier.height(8.dp))
+                val authLabel = when (profile.authPolicy) {
+                    null -> stringResource(R.string.profile_auth_title)
+                    ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> stringResource(R.string.profile_auth_any)
+                    ProfileAuthPolicy.BIOMETRIC_ONLY -> stringResource(R.string.profile_auth_biometric_only)
+                    ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE -> stringResource(R.string.profile_auth_two_factor)
+                }
+                val scheduleLabel = profile.schedule?.takeIf { it.enabled }?.let { formatScheduleSummary(context, it) }
+                    ?: stringResource(R.string.profile_schedule_title)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (onAuthPolicy != null) {
+                        OutlinedButton(
+                            onClick = onAuthPolicy,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, cardContent.copy(alpha = 0.35f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = cardContent)
+                        ) {
+                            Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(16.dp.scaledWithText()))
+                            Spacer(Modifier.width(6.dp))
+                            Text(authLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (onSchedule != null) {
+                        OutlinedButton(
+                            onClick = onSchedule,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, cardContent.copy(alpha = 0.35f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = cardContent)
+                        ) {
+                            Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(16.dp.scaledWithText()))
+                            Spacer(Modifier.width(6.dp))
+                            Text(scheduleLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
             }
         }

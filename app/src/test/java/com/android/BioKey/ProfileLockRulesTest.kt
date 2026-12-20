@@ -262,7 +262,7 @@ class ProfileLockRulesTest {
 
         freshVault()
         waitForWrites()
-        assertEquals(3, prefs.getInt("lock_model_version", 0))
+        assertEquals(4, prefs.getInt("lock_model_version", 0))
         assertEquals(setOf(bank, chat), prefs.getStringSet("locked_apps_set", null))
         assertTrue(prefs.getBoolean("setup_completed", false))
         assertTrue(prefs.getBoolean("accessibility_self_protection_enabled", false))
@@ -447,7 +447,7 @@ class ProfileLockRulesTest {
         assertEquals(LockTimeoutMode.IMMEDIATE, vault.getTimeoutMode(custom)) // the owner's own profile
         assertEquals(setOf(chat, bank, other, custom), vault.lockedAppsFlow.value)
         waitForWrites()
-        assertEquals(3, prefs.getInt("lock_model_version", 0))
+        assertEquals(4, prefs.getInt("lock_model_version", 0))
         assertEquals(LockTimeoutMode.ON_SCREEN_OFF, freshVault().getTimeoutMode(chat))
     }
 

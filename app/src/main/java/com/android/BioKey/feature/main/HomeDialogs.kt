@@ -22,7 +22,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.PhonelinkLock
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,8 +61,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.BioKey.R
 import com.android.BioKey.core.data.LockTimeoutMode
+import com.android.BioKey.core.data.ProfileAccent
+import com.android.BioKey.core.data.ProfileAuthPolicy
 import com.android.BioKey.core.data.SecurityProfile
 import com.android.BioKey.core.data.openFor
+import com.android.BioKey.core.security.HandoffMode
+import com.android.BioKey.core.security.OwnerPassphrase
 import com.android.BioKey.core.security.ProtectionGaps
 import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.core.security.UnlockAttempts
@@ -87,6 +93,9 @@ internal class HomeOverlays(
     newProfileForPackage: MutableState<String?>,
     showEditProfile: MutableState<Boolean>,
     showRelock: MutableState<Boolean>,
+    showProfileAuth: MutableState<Boolean>,
+    showProfileSchedule: MutableState<Boolean>,
+    showDoubleLocked: MutableState<Boolean>,
     showActivity: MutableState<Boolean>,
     showUnlocked: MutableState<Boolean>,
     explainPackage: MutableState<String?>,
@@ -101,6 +110,9 @@ internal class HomeOverlays(
     var newProfileForPackage by newProfileForPackage
     var showEditProfile by showEditProfile
     var showRelock by showRelock
+    var showProfileAuth by showProfileAuth
+    var showProfileSchedule by showProfileSchedule
+    var showDoubleLocked by showDoubleLocked
     /** Review. */
     var showActivity by showActivity
     var showUnlocked by showUnlocked
@@ -119,6 +131,9 @@ internal fun rememberHomeOverlays(): HomeOverlays {
     val newProfileForPackage = rememberSaveable { mutableStateOf<String?>(null) }
     val showEditProfile = rememberSaveable { mutableStateOf(false) }
     val showRelock = rememberSaveable { mutableStateOf(false) }
+    val showProfileAuth = rememberSaveable { mutableStateOf(false) }
+    val showProfileSchedule = rememberSaveable { mutableStateOf(false) }
+    val showDoubleLocked = rememberSaveable { mutableStateOf(false) }
     val showActivity = rememberSaveable { mutableStateOf(false) }
     val showUnlocked = rememberSaveable { mutableStateOf(false) }
     val explainPackage = rememberSaveable { mutableStateOf<String?>(null) }
@@ -126,7 +141,8 @@ internal fun rememberHomeOverlays(): HomeOverlays {
     return remember {
         HomeOverlays(
             showProtectionSheet, optionsForPackage, showAddApps, showNewProfile, newProfileForPackage,
-            showEditProfile, showRelock, showActivity, showUnlocked, explainPackage, explainJustLocked
+            showEditProfile, showRelock, showProfileAuth, showProfileSchedule, showDoubleLocked,
+            showActivity, showUnlocked, explainPackage, explainJustLocked
         )
     }
 }
@@ -173,6 +189,7 @@ internal fun HomeDialogs(
     val reviewState by homeViewModel.review.collectAsStateWithLifecycle()
 
     if (overlays.showProtectionSheet) {
+        val handoffActive = HandoffMode.state.collectAsStateWithLifecycle().value.active
         ProtectionSheet(
             look = look,
             onAction = {
@@ -186,6 +203,17 @@ internal fun HomeDialogs(
             onLockAll = {
                 overlays.showProtectionSheet = false
                 onLockAll(true)
+            },
+            handoffActive = handoffActive,
+            onToggleHandoff = {
+                overlays.showProtectionSheet = false
+                if (handoffActive) {
+                    HandoffMode.exit(context)
+                    BioKeyMessages.show(res.getString(R.string.handoff_ended), Icons.Rounded.LockOpen)
+                } else {
+                    HandoffMode.enter(context, allowedPackage = null, allowedLabel = null)
+                    BioKeyMessages.show(res.getString(R.string.handoff_started), Icons.Rounded.PhonelinkLock)
+                }
             },
             onDismiss = { overlays.showProtectionSheet = false }
         )
@@ -334,11 +362,13 @@ internal fun HomeDialogs(
     }
 
     if (overlays.showNewProfile) {
+        var chosenAccent = ProfileAccent.DEFAULT
         ProfileDetailsDialog(
             existing = null,
             onDismiss = { overlays.showNewProfile = false; overlays.newProfileForPackage = null },
+            onAccentSave = { chosenAccent = it },
             onSave = { name, iconKey ->
-                val created = vault.createProfile(name, iconKey)
+                val created = vault.createProfile(name, iconKey, accent = chosenAccent)
                 overlays.showNewProfile = false
                 onFilterChange(created.id)
                 val forPkg = overlays.newProfileForPackage
@@ -362,11 +392,13 @@ internal fun HomeDialogs(
     }
 
     if (overlays.showEditProfile && currentProfile != null) {
+        var chosenAccent = currentProfile.accent
         ProfileDetailsDialog(
             existing = currentProfile,
             onDismiss = { overlays.showEditProfile = false },
+            onAccentSave = { chosenAccent = it },
             onSave = { name, iconKey ->
-                vault.updateProfileDetails(currentProfile.id, name = name, iconKey = iconKey)
+                vault.updateProfileDetails(currentProfile.id, name = name, iconKey = iconKey, accent = chosenAccent)
                 overlays.showEditProfile = false
             },
             onDelete = {
@@ -401,6 +433,69 @@ internal fun HomeDialogs(
             onDismiss = { overlays.showRelock = false },
             settingsDefault = defaultTimeout
         )
+    }
+
+    if (overlays.showProfileAuth && currentProfile != null) {
+        val passphraseSet by OwnerPassphrase.isSetFlow.collectAsStateWithLifecycle()
+        ProfileAuthSheet(
+            profileName = currentProfile.name,
+            current = currentProfile.authPolicy,
+            passphraseSet = passphraseSet,
+            onSelect = { policy ->
+                fun rank(p: ProfileAuthPolicy?): Int = when (p) {
+                    ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE -> 3
+                    ProfileAuthPolicy.BIOMETRIC_ONLY -> 2
+                    null -> if (vault.isBiometricOnly()) 2 else 1
+                    ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> 1
+                }
+                if (rank(policy) < rank(currentProfile.authPolicy)) {
+                    ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.PROFILE_AUTH_WEAKENED, currentProfile.name)
+                }
+                vault.setProfileAuthPolicy(currentProfile.id, policy)
+                overlays.showProfileAuth = false
+            },
+            onDismiss = { overlays.showProfileAuth = false }
+        )
+    }
+
+    if (overlays.showProfileSchedule && currentProfile != null) {
+        ProfileScheduleSheet(
+            profileName = currentProfile.name,
+            current = currentProfile.schedule,
+            onSave = { schedule ->
+                if (schedule != currentProfile.schedule) {
+                    ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.PROFILE_SCHEDULE_CHANGED, currentProfile.name)
+                }
+                vault.setProfileSchedule(currentProfile.id, schedule)
+                overlays.showProfileSchedule = false
+            },
+            onDismiss = { overlays.showProfileSchedule = false }
+        )
+    }
+
+    if (overlays.showDoubleLocked) {
+        val overlapApps = remember(installedApps, lockedApps, lockedByAndroid) {
+            installedApps.filter { it.packageName in lockedApps && it.packageName in lockedByAndroid }
+        }
+        var hasAppLockSettings by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            hasAppLockSettings = withContext(Dispatchers.IO) { IntentNavigationHelper.hasAppLockSettingsPage(context) }
+        }
+        LaunchedEffect(overlapApps.isEmpty()) {
+            if (overlapApps.isEmpty()) overlays.showDoubleLocked = false
+        }
+        if (overlapApps.isNotEmpty()) {
+            DoubleLockedAppsSheet(
+                apps = overlapApps,
+                onKeepAndroidOnly = { app ->
+                    onToggleLock(app, false)
+                },
+                onOpenAndroidAppLock = if (hasAppLockSettings) {
+                    { IntentNavigationHelper.openAppLockSettings(context) }
+                } else null,
+                onDismiss = { overlays.showDoubleLocked = false }
+            )
+        }
     }
 
     if (overlays.showAddApps && currentProfile != null) {
@@ -480,13 +575,23 @@ private fun ProtectionSheet(
     onAction: () -> Unit,
     onPause: () -> Unit,
     onLockAll: () -> Unit,
+    handoffActive: Boolean = false,
+    onToggleHandoff: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     // Open in full: it's short, and in a short window (landscape) half-open would hide its action.
     val sheetState = rememberExpandedSheetState()
     BioKeySheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         ProtectDialogWindow()
-        ProtectionSheetContent(look, onAction, onPause, onLockAll, Modifier.verticalScroll(rememberScrollState()))
+        ProtectionSheetContent(
+            look = look,
+            onAction = onAction,
+            onPause = onPause,
+            onLockAll = onLockAll,
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            handoffActive = handoffActive,
+            onToggleHandoff = onToggleHandoff
+        )
     }
 }
 
@@ -498,7 +603,9 @@ internal fun ProtectionSheetContent(
     onAction: () -> Unit,
     onPause: () -> Unit,
     onLockAll: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    handoffActive: Boolean = false,
+    onToggleHandoff: (() -> Unit)? = null
 ) {
     val badgeShape = if (look.action == null) MaterialShapes.Cookie9Sided.toShape() else RoundedCornerShape(22.dp)
     Column(
@@ -556,6 +663,14 @@ internal fun ProtectionSheetContent(
                 Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.shortcut_lock_all_long))
+            }
+            if (onToggleHandoff != null) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onToggleHandoff, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                    Icon(Icons.Rounded.PhonelinkLock, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(if (handoffActive) R.string.handoff_end else R.string.handoff_start_all))
+                }
             }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = onPause, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {

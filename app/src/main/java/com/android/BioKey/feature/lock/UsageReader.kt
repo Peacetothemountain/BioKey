@@ -101,7 +101,7 @@ internal class UsageReader(
         val now = System.currentTimeMillis()
         // Nothing to protect: only the lock state matters, and a fresh look once there is again.
         // (The switch itself: a pause that ran out is ended on the main thread, see onBatch.)
-        if (!vault.globalLockEnabledFlow.value || vault.getLockedPackages().isEmpty()) {
+        if (!com.android.BioKey.core.security.HandoffMode.isActive && (!vault.globalLockEnabledFlow.value || vault.getLockedPackages().isEmpty())) {
             wasIdle = true
             delivered.clear()
             queriedUntil = now
