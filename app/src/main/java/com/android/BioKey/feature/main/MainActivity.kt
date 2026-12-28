@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
             // few seconds. A session that ran out meanwhile is found as BioKey comes back (onResume).
             LaunchedEffect(isAuthenticated) {
                 if (!isAuthenticated) return@LaunchedEffect
+                launch(Dispatchers.IO) { vault.onOwnerPresent() }
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     // Locked from elsewhere ("lock all" from a tile, the shortcut, the status
                     // sheet, the screen turning off): BioKey's screens go at once.

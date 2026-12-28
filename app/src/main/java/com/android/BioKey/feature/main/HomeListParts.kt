@@ -56,6 +56,7 @@ import com.android.BioKey.core.data.LockTimeoutMode
 import com.android.BioKey.core.data.ProfileAccent
 import com.android.BioKey.core.data.ProfileAuthPolicy
 import com.android.BioKey.core.data.SecurityProfile
+import com.android.BioKey.core.security.SecurityVault
 import com.android.BioKey.ui.theme.BioKeySwitch
 import com.android.BioKey.ui.theme.GroupInset
 import com.android.BioKey.ui.theme.SEPARATOR
@@ -102,6 +103,7 @@ internal fun ProfileCard(
     onSchedule: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val vault = SecurityVault.getInstance(context)
     val colors = MaterialTheme.colorScheme
     val cardContainer = when (profile.accent) {
         ProfileAccent.DEFAULT, ProfileAccent.SECONDARY -> colors.secondaryContainer
@@ -139,7 +141,7 @@ internal fun ProfileCard(
                         text = pluralStringResource(R.plurals.home_app_count, appCount, appCount) + SEPARATOR +
                             when {
                                 !profile.enabled -> stringResource(R.string.home_off)
-                                !profile.isEffectivelyEnabled() -> stringResource(R.string.profile_schedule_inactive_now).lowercase()
+                                !vault.isProfileActive(profile) -> stringResource(R.string.profile_schedule_inactive_now).lowercase()
                                 else -> stringResource((profile.timeoutMode ?: defaultTimeout).relockPhraseRes).lowercase()
                             },
                         style = MaterialTheme.typography.bodyMedium

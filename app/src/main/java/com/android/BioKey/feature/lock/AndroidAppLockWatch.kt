@@ -42,7 +42,8 @@ internal class AndroidAppLockWatch(
         fun isLocked(pkg: String): Boolean
         /** [pkg] has a session its re-lock delay still honours. */
         fun isUnlocked(pkg: String): Boolean
-        fun isBiometricOnly(): Boolean
+        /** Whether the owner asks for more than the screen lock for [pkg]: in Settings, or by its profile. */
+        fun isBiometricOnly(pkg: String): Boolean
         /**
          * A cover BioKey put up at a tap is lowered, so Android's prompt shows. Returns the app it
          * was for if the tap named that one locked app only, moments ago; else null.
@@ -209,7 +210,7 @@ internal class AndroidAppLockWatch(
         lastWindowIds.clear()
         for (i in list.indices) lastWindowIds.add(list[i].id)
         if (pending) {
-            val words = promptWords
+            val words = promptWords.takeIf { state.acceptsPrompt(lastWindowIds) }
             for (i in list.indices) {
                 val w = list[i]
                 if (w.type == AccessibilityWindowInfo.TYPE_SYSTEM && state.mayBePromptWindow(w.id) && words?.isPromptWindow(w.title) == true) {
@@ -240,7 +241,9 @@ internal class AndroidAppLockWatch(
         val named = namesNow() ?: return
         val list = host.windowList() ?: return
         promptReads++
+        val newPrompts = state.acceptsPrompt(list.mapTo(HashSet()) { it.id })
         for (w in list) {
+            if (!newPrompts && !state.isPromptWindow(w.id)) continue
             if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM || !state.mayBePromptWindow(w.id) || !words.isPromptWindow(w.title)) continue
             val root = runCatching { w.root }.getOrNull() ?: continue
             try {
@@ -381,7 +384,7 @@ internal class AndroidAppLockWatch(
         if (!host.isLocked(pkg) || host.isUnlocked(pkg)) return
         UnlockAttempts.load(context)
         val why = when {
-            host.isBiometricOnly() -> "face or fingerprint only"
+            host.isBiometricOnly(pkg) -> "face or fingerprint only"
             UnlockAttempts.enabled.value -> "failed unlock alerts are on"
             else -> null
         }

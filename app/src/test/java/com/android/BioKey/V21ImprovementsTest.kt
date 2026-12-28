@@ -16,6 +16,7 @@ import com.android.BioKey.core.security.ProtectionEngine
 import com.android.BioKey.core.security.ProtectionGaps
 import com.android.BioKey.core.security.SecurityEngine
 import com.android.BioKey.core.security.SecurityVault
+import com.android.BioKey.core.security.TrustedClock
 import com.android.BioKey.core.security.UnlockMethods
 import com.android.BioKey.core.security.VaultIntegrity
 import com.android.BioKey.feature.lock.LockCoverView
@@ -49,6 +50,7 @@ import org.robolectric.annotation.Config
 class V21ImprovementsTest {
 
     private lateinit var context: Context
+    private val zone = TimeZone.getDefault()
 
     @Before
     fun setUp() {
@@ -64,6 +66,9 @@ class V21ImprovementsTest {
 
     @After
     fun tearDown() {
+        TimeZone.setDefault(zone)
+        TrustedClock.restoreHooksForTests()
+        TrustedClock.resetForTests()
         SecurityVault.resetForTests()
         LockStateTracker.resetForTests()
         HandoffMode.resetForTests()
@@ -117,6 +122,49 @@ class V21ImprovementsTest {
         assertTrue(tamperedReload.globalLockEnabledFlow.value)
         assertFalse(tamperedReload.isKeyguardCameraAllowed())
         assertTrue("Tampered disabled profile must fail closed to enabled", tamperedReload.isAppLocked("com.bank.app"))
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun signing(payload: ByteArray, createIfMissing: Boolean): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest("secret:".toByteArray() + payload)
+
+    @Test
+    fun signingIsTriedAgainWhenTheKeystoreFailsForAMoment() {
+        var tries = 0
+        VaultIntegrity.hmac = { payload, create -> if (++tries < 3) error("busy") else signing(payload, create) }
+        val payload = "settings".toByteArray()
+        val mac = VaultIntegrity.sign(payload)
+        assertEquals(3, tries)
+        assertEquals(VaultIntegrity.Verification.VALID, VaultIntegrity.verify(payload, mac))
+    }
+
+    @Test
+    fun schedulesOutliveAFailedIntegrityCheckButUnlockNothingUntilReviewed() {
+        VaultIntegrity.hmac = ::signing
+        val vault = scheduledVaultAtTen(network = true)
+        val outside = ProfileSchedule(true, 20 * 60, 21 * 60)
+        val id = vault.profilesFlow.value.first { it.name == "Office" }.id
+        vault.setProfileSchedule(id, outside)
+        assertFalse(vault.isAppLocked("com.slack.app"))
+        vault.awaitPendingWrites()
+        // Saved unsigned, as when the Keystore failed.
+        context.getSharedPreferences("biokey_vault", Context.MODE_PRIVATE).edit().remove("vault_integrity_mac").commit()
+
+        fun reload(): SecurityVault {
+            SecurityVault.resetForTests()
+            VaultIntegrity.hmac = ::signing
+            return SecurityVault.getInstance(context).also { it.awaitPendingWrites() }
+        }
+        // Held at once, and still after BioKey starts again with what it saved then.
+        repeat(2) {
+            val held = reload()
+            assertEquals(outside, held.profilesFlow.value.first { it.id == id }.schedule)
+            assertTrue(held.isAppLocked("com.slack.app"))
+            assertTrue("com.slack.app" in held.getLockedPackages())
+        }
+        SecurityVault.getInstance(context).acceptSchedules()
+        assertFalse(SecurityVault.getInstance(context).isAppLocked("com.slack.app"))
+        assertFalse(reload().isAppLocked("com.slack.app"))
     }
 
     // ---- Per-Profile Authentication Policy ----
@@ -218,7 +266,10 @@ class V21ImprovementsTest {
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
 
-        SecurityVault.scheduleClock = { mon10 }
+        var sinceBoot = 1_000L
+        TrustedClock.elapsed = { sinceBoot }
+        TrustedClock.networkTime = { mon10 }
+        TrustedClock.resetForTests()
         val vault = SecurityVault.getInstance(context)
         val work = vault.createProfile("Office", "work")
         vault.addAppsToProfile(work.id, listOf("com.slack.app"))
@@ -228,9 +279,63 @@ class V21ImprovementsTest {
         assertTrue("com.slack.app" in vault.getLockedPackages())
 
         // Move outside the schedule window -> getLockedPackages() auto-syncs without waiting for alarm.
-        SecurityVault.scheduleClock = { mon20 }
+        sinceBoot += mon20 - mon10
         assertFalse(vault.isAppLocked("com.slack.app"))
         assertFalse("com.slack.app" in vault.getLockedPackages())
+    }
+
+    /** A vault with com.slack.app locked 9:00 to 17:00 every day, at 10:00 UTC. */
+    private fun scheduledVaultAtTen(network: Boolean): SecurityVault {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        val ten = 10 * 60 * 60_000L
+        TrustedClock.elapsed = { 1_000L }
+        TrustedClock.wall = { ten }
+        TrustedClock.networkTime = { if (network) ten else null }
+        TrustedClock.resetForTests()
+        val vault = SecurityVault.getInstance(context)
+        vault.onOwnerPresent() // UTC is the owner's
+        val work = vault.createProfile("Office", "work")
+        vault.addAppsToProfile(work.id, listOf("com.slack.app"))
+        vault.setProfileSchedule(work.id, ProfileSchedule(true, 9 * 60, 17 * 60))
+        assertTrue(vault.isAppLocked("com.slack.app"))
+        return vault
+    }
+
+    @Test
+    fun settingThePhonesClockOpensNoScheduledApp() {
+        for (network in listOf(true, false)) {
+            SecurityVault.resetForTests()
+            val vault = scheduledVaultAtTen(network)
+            TrustedClock.wall = { 20 * 60 * 60_000L }
+            vault.onTimeChanged()
+            assertTrue("network time: $network", vault.isAppLocked("com.slack.app"))
+            assertTrue("com.slack.app" in vault.getLockedPackages())
+        }
+    }
+
+    @Test
+    fun aTimeZoneSetByHandOpensNoScheduledAppUntilTheOwnerIsInBioKey() {
+        val vault = scheduledVaultAtTen(network = true)
+        android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.AUTO_TIME_ZONE, 0)
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo")) // 19:00 there
+        vault.onTimeChanged()
+        assertTrue(vault.isAppLocked("com.slack.app"))
+        // Nor by BioKey starting again.
+        vault.awaitPendingWrites()
+        SecurityVault.resetForTests()
+        val again = SecurityVault.getInstance(context)
+        assertTrue(again.isAppLocked("com.slack.app"))
+        again.onOwnerPresent()
+        assertFalse(again.isAppLocked("com.slack.app"))
+    }
+
+    @Test
+    fun aTimeZoneAndroidWorkedOutCountsAtOnce() {
+        val vault = scheduledVaultAtTen(network = true)
+        android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.AUTO_TIME_ZONE, 1)
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
+        vault.onTimeChanged()
+        assertFalse(vault.isAppLocked("com.slack.app"))
     }
 
     // ---- Hand-off Mode & Shared LockDecisionCoordinator ----
@@ -257,6 +362,42 @@ class V21ImprovementsTest {
         HandoffMode.exit(context)
         assertFalse(HandoffMode.isActive)
         assertFalse(LockDecisionCoordinator.isEffectivelyLocked(context, vault, "com.whatsapp"))
+    }
+
+    @Test
+    fun handoffModeLocksBioKeyItself() {
+        LockStateTracker.onOwnAppUnlocked()
+        HandoffMode.enter(context)
+        assertFalse("handed over open, anyone could end it", LockStateTracker.isOwnAppUnlocked())
+    }
+
+    @Test
+    fun handoffModeOutlastsBioKeysProcessButNotARestart() {
+        fun boot(count: Int) = android.provider.Settings.Global.putInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, count)
+        boot(4)
+        HandoffMode.enter(context, allowedPackage = "com.spotify.music", allowedLabel = "Spotify")
+        HandoffMode.resetForTests() // the process ended
+        HandoffMode.restore(context)
+        assertTrue(HandoffMode.isActive)
+        assertEquals("com.spotify.music", HandoffMode.allowedPackage)
+
+        HandoffMode.resetForTests()
+        boot(5)
+        HandoffMode.restore(context)
+        assertFalse("the phone restarted", HandoffMode.isActive)
+
+        HandoffMode.enter(context)
+        HandoffMode.exit(context)
+        HandoffMode.restore(context)
+        assertFalse("ended by the owner", HandoffMode.isActive)
+    }
+
+    @Test
+    fun compatibilityModeNeverSlowsDownOnTheHomeScreen() {
+        val cadence = LockDecisionCoordinator.AdaptivePollCadence()
+        repeat(40) {
+            assertEquals(150L, cadence.nextDelay(hasActivityNews = false, engineQuiet = true, idle = false, pausedUntilWall = 0L, homeInFront = true))
+        }
     }
 
     @Test

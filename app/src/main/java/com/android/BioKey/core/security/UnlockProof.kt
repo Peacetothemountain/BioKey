@@ -139,6 +139,9 @@ object UnlockProof {
         return false
     }
 
+    /** Matches Android reported have gone unproved more than once running, with nothing proved since. */
+    val keepsFailing: Boolean get() = failures >= FAILURES_BEFORE_OFF
+
     /** Logged once per run of BioKey: the passphrase was asked for because no proof could be. */
     @Volatile private var saidPassphraseInstead = false
 

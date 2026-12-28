@@ -51,7 +51,7 @@ body:
     attributes:
       label: BioKey version
       description: At the foot of BioKey’s settings, or in Android Settings > Apps > BioKey, at the bottom of the page.
-      placeholder: "2.0.4"
+      placeholder: "2.1.1"
     validations:
       required: true
 

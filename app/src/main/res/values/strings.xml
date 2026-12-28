@@ -717,7 +717,7 @@
     <string name="prompt_unlock_discreet">Unlock app</string>
     <string name="prompt_two_factor_passphrase">Enter your passphrase to finish unlocking</string>
 
-    <string name="change_vault_tampered">BioKey’s saved lock settings didn’t pass their integrity check and fell back to immediate re-lock</string>
+    <string name="change_vault_tampered">BioKey’s saved lock settings didn’t pass their integrity check. Apps re-lock at once, and profile schedules are ignored until you review this</string>
     <string name="change_profile_auth_weakened">Profile unlock requirement weakened: %1$s</string>
     <string name="change_profile_schedule_changed">Profile schedule changed: %1$s</string>
     <string name="change_discreet_cover_off">“Hide app name and icon on lock cover” switched off</string>
@@ -728,9 +728,10 @@
     <string name="profile_auth_any">Biometrics or screen lock</string>
     <string name="profile_auth_any_summary">Allows your phone’s PIN, pattern or password</string>
     <string name="profile_auth_biometric_only">Face or fingerprint only</string>
-    <string name="profile_auth_biometric_only_summary">Refuses your screen lock; uses your passphrase if set</string>
+    <string name="profile_auth_biometric_only_summary">Refuses your screen lock, for these apps and for BioKey itself; uses your passphrase if set</string>
     <string name="profile_auth_two_factor">Biometrics + passphrase</string>
-    <string name="profile_auth_two_factor_summary">Requires a face or fingerprint, then your BioKey passphrase</string>
+    <string name="profile_auth_two_factor_summary">Requires a face or fingerprint, then your BioKey passphrase. BioKey itself refuses your screen lock too</string>
+    <string name="profile_auth_confirm_weaker">Lower this profile’s unlock requirement</string>
     <string name="profile_auth_two_factor_needs_passphrase">Set a BioKey passphrase in Settings to require both</string>
     <string name="unlock_asks_biometric_and_passphrase">your face or fingerprint and passphrase</string>
 

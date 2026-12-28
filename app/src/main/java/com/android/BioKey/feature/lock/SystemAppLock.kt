@@ -50,6 +50,8 @@ internal class SystemAppLock {
     private var goneAt = 0L
     /** Whether a window list has had the cover or its prompt on it yet. */
     private var listed = false
+    /** Whether a window list has had the cover itself on it: only then does its absence say it went ([acceptsPrompt]). */
+    private var coverListed = false
     /** The locked apps the waiting cover is for, as its prompt names them. */
     private val apps = LinkedHashSet<String>()
     /** Apps the waiting cover has let through already. */
@@ -93,10 +95,23 @@ internal class SystemAppLock {
     /** Whether window [id] can be the waiting cover's prompt: one that wasn't on screen before the cover came. */
     fun mayBePromptWindow(id: Int): Boolean = coverAt != 0L && id !in windowsBefore
 
+    /**
+     * Whether a prompt first seen among these windows ([liveIds]) can be Android's own: with the
+     * cover on screen, or the first one, taking over from it (its scrim takes the cover out of the
+     * window list). Not one that comes once both have gone, or after another. Every app's biometric
+     * prompt is a window of SystemUI's, so another app could otherwise put up one worded like
+     * Android's just after a real cover went, and have an app it names taken for one Android let
+     * through. A cover never listed can't be seen to go, so there any prompt still counts.
+     */
+    fun acceptsPrompt(liveIds: Set<Int>): Boolean =
+        !coverListed || (goneAt == 0L && promptWindows.isEmpty()) || liveIds.any { it in coverWindows }
+
     /** Window [id] is the waiting cover's prompt. */
     fun onPromptWindow(id: Int) {
         if (coverAt != 0L) promptWindows += id
     }
+
+    fun isPromptWindow(id: Int): Boolean = id in promptWindows
 
     /**
      * A window list was read at [now], with these windows ([liveIds]): the cover or its prompt
@@ -104,6 +119,7 @@ internal class SystemAppLock {
      */
     fun onWindows(liveIds: Set<Int>, now: Long) {
         if (coverAt == 0L) return
+        if (liveIds.any { it in coverWindows }) coverListed = true
         val up = liveIds.any { it in coverWindows || it in promptWindows }
         when {
             up -> {
@@ -161,6 +177,7 @@ internal class SystemAppLock {
         coverAt = 0L
         goneAt = 0L
         listed = false
+        coverListed = false
         apps.clear()
         passed.clear()
         guessed = null

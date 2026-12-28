@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityRecord
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.test.core.app.ApplicationProvider
 import com.android.BioKey.core.data.LockTimeoutMode
+import com.android.BioKey.core.data.ProfileAuthPolicy
 import com.android.BioKey.core.diagnostics.DiagnosticLog
 import com.android.BioKey.core.security.AlsoLockedByAndroid
 import com.android.BioKey.core.security.LockStateTracker
@@ -418,6 +419,56 @@ class SystemAppLockTest {
         assertFalse(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
         assertEquals(listOf("Covered $x (opened)"), covered(x))
         assertTrue(DiagnosticLog.entries().any { it.text == "$x opened through Android's App lock; asking again (face or fingerprint only)" })
+    }
+
+    /** A change to the windows on screen that no app's event told of. */
+    private fun windowsChanged() {
+        engine.get().onAccessibilityEvent(AccessibilityEvent(AccessibilityEvent.TYPE_WINDOWS_CHANGED).apply {
+            AccessibilityEvent::class.java.getDeclaredMethod("setWindowChanges", Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(this, AccessibilityEvent.WINDOWS_CHANGE_REMOVED)
+        })
+        idle(100)
+    }
+
+    @Test
+    fun aPromptAfterAndroidsCoverWentIsntAndroids() {
+        // A real cover (another app's), cancelled; then some app's own prompt, worded as Android's.
+        androidCoverComesUp()
+        onScreen(window(1, launcher))
+        windowsChanged()
+        androidAsksForNotes()
+        androidLetsThrough(x)
+        assertFalse(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+        assertEquals(listOf("Covered $x (opened)"), covered(x))
+    }
+
+    @Test
+    fun aPromptAfterAndroidsOwnDoesntKeepItsMomentGoing() {
+        androidCoverComesUp()
+        androidAsksForNotes()
+        // Cancelled, and another app's prompt is up in the same moment, in a window of its own.
+        onScreen(systemUiWindow(promptWindowId + 1, title, title, "Notes", oneApp, "Use PIN"))
+        windowsChanged()
+        idle(3_000)
+        androidLetsThrough(x)
+        assertFalse(LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+    }
+
+    @Test
+    fun aProfileStricterThanAndroidStillAsksAfterIt() {
+        // Android's prompt always takes the screen lock, which this profile doesn't.
+        val profile = vault.createProfile("Private", "shield")
+        vault.addAppsToProfile(profile.id, listOf(x))
+        for (policy in listOf(ProfileAuthPolicy.BIOMETRIC_ONLY, ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE)) {
+            vault.setProfileAuthPolicy(profile.id, policy)
+            DiagnosticLog.clear()
+            androidCoverComesUp()
+            androidAsksForNotes()
+            androidLetsThrough(x)
+            assertFalse("$policy", LockStateTracker.isAppUnlocked(x, LockTimeoutMode.IMMEDIATE))
+            assertTrue("$policy", DiagnosticLog.entries().any { it.text == "$x opened through Android's App lock; asking again (face or fingerprint only)" })
+            homeInFront()
+        }
     }
 
     @Test

@@ -156,6 +156,8 @@ class BioKeyApplication : Application() {
             try {
                 // Pre-warm SecurityVault so UI threads find it ready in memory
                 SecurityVault.getInstance(app)
+                // Before the slower reads: hand-off mode goes on if only BioKey's process ended.
+                HandoffMode.restore(app)
                 // Off the main thread, so a prompt's first miss or a screen-off doesn't wait for the disk.
                 UnlockAttempts.load(app)
                 NewAppSuggestions.load(app)
@@ -200,7 +202,7 @@ class BioKeyApplication : Application() {
                     initExecutor.execute {
                         try {
                             if (intent.action == Intent.ACTION_TIME_CHANGED) ProtectionGaps.onClockChanged(app)
-                            SecurityVault.getInstance(app).refreshSchedules()
+                            SecurityVault.getInstance(app).onTimeChanged()
                         } finally {
                             pending.finish()
                         }

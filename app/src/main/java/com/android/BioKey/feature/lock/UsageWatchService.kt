@@ -319,6 +319,9 @@ class UsageWatchService : Service() {
      */
     @Volatile private var quiet = false
 
+    /** A home screen (or nothing known yet) is in front: the next app opens from there ([LockDecisionCoordinator.AdaptivePollCadence]). */
+    @Volatile private var homeInFront = true
+
     private val pollCadence = LockDecisionCoordinator.AdaptivePollCadence()
 
     private fun isEffectivelyLocked(pkg: String): Boolean =
@@ -337,7 +340,8 @@ class UsageWatchService : Service() {
                 hasActivityNews = news,
                 engineQuiet = quiet,
                 idle = batch.idle,
-                pausedUntilWall = vault.pausedUntilFlow.value
+                pausedUntilWall = vault.pausedUntilFlow.value,
+                homeInFront = homeInFront
             )
             workerHandler.postDelayed(this, nextDelay)
         }
@@ -884,6 +888,7 @@ class UsageWatchService : Service() {
     private fun onBatch(batch: Batch) {
         applyBatch(batch)
         quiet = isRunning && isQuiet()
+        homeInFront = foreground?.let { ForegroundRules.isLauncher(this, it) } ?: true
     }
 
     /**

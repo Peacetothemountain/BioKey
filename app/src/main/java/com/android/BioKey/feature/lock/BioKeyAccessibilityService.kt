@@ -256,7 +256,7 @@ class BioKeyAccessibilityService : AccessibilityService() {
         override fun knownPackage(windowId: Int) = windowPackages[windowId]
         override fun isLocked(pkg: String) = isEffectivelyLocked(pkg)
         override fun isUnlocked(pkg: String) = LockStateTracker.isAppUnlocked(pkg, effectiveTimeout(pkg))
-        override fun isBiometricOnly() = vault.isBiometricOnly()
+        override fun isBiometricOnly(pkg: String) = SecurityEngine.biometricOnlyRequestedFor(this@BioKeyAccessibilityService, pkg)
         override fun lowerTapCover(now: Long) = this@BioKeyAccessibilityService.lowerTapCover(now)
         override fun guarded(what: String, block: () -> Unit) = this@BioKeyAccessibilityService.guarded(what, block)
     })

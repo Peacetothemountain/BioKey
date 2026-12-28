@@ -100,7 +100,8 @@ internal object LockDecisionCoordinator {
      * Runs at [BASE_POLL_MS] (150 ms) during active transitions, then gently eases to [STEADY_MID_MS]
      * (300 ms) and [STEADY_MAX_MS] (500 ms) during sustained quiet single-app foreground stretches
      * (e.g. reading or video playback), snapping immediately back to [BASE_POLL_MS] on any activity
-     * transition, screen event, or vault change.
+     * transition, screen event, or vault change. Never eased on the home screen, where the next app
+     * is opened from: a locked one would show for that much longer before its cover.
      */
     class AdaptivePollCadence {
         companion object {
@@ -123,6 +124,7 @@ internal object LockDecisionCoordinator {
             engineQuiet: Boolean,
             idle: Boolean,
             pausedUntilWall: Long,
+            homeInFront: Boolean = false,
             nowWall: Long = System.currentTimeMillis()
         ): Long {
             if (idle && !HandoffMode.isActive) {
@@ -133,7 +135,7 @@ internal object LockDecisionCoordinator {
                     IDLE_POLL_MS
                 }
             }
-            if (hasActivityNews || !engineQuiet) {
+            if (hasActivityNews || !engineQuiet || homeInFront) {
                 steadyQuietPolls = 0
                 return BASE_POLL_MS
             }

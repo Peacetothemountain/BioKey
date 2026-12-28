@@ -5,9 +5,9 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import com.android.BioKey.core.BioKeyExecutors
 import com.android.BioKey.core.bestEffort
-import com.android.BioKey.core.data.SecurityProfile
 
 /**
  * Schedules the next offline profile-schedule transition via [AlarmManager.setAndAllowWhileIdle]
@@ -20,24 +20,22 @@ object ProfileScheduleController {
     private const val REQUEST_CODE = 4102
     @Volatile private var alarmArmed = false
 
-    /** Arms or cancels the next wakeup alarm based on all enabled scheduled [profiles]. */
-    fun sync(context: Context, profiles: List<SecurityProfile>, nowMillis: Long = System.currentTimeMillis()) {
-        val nextAt = profiles
-            .asSequence()
-            .filter { it.enabled && it.schedule?.enabled == true }
-            .mapNotNull { it.schedule?.nextBoundaryMillis(nowMillis) }
-            .minOrNull()
-        if (nextAt == null && !alarmArmed) return
+    /**
+     * Arms the wakeup for when a schedule next turns a profile on or off, [untilNext] milliseconds
+     * from now, or cancels it with null. On the clock since boot, which setting the phone's time doesn't move.
+     */
+    fun sync(context: Context, untilNext: Long?) {
+        if (untilNext == null && !alarmArmed) return
         val app = context.applicationContext
         val alarm = app.getSystemService(AlarmManager::class.java) ?: return
         val pi = pendingIntent(app)
-        if (nextAt == null) {
+        if (untilNext == null) {
             alarmArmed = false
             bestEffort { alarm.cancel(pi) }
             return
         }
         alarmArmed = true
-        bestEffort { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextAt, pi) }
+        bestEffort { alarm.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + untilNext, pi) }
     }
 
     private fun pendingIntent(app: Context): PendingIntent = PendingIntent.getBroadcast(

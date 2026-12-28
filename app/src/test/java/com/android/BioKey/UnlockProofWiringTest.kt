@@ -6,6 +6,7 @@ import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.android.BioKey.core.data.ProfileAuthPolicy
 import com.android.BioKey.core.security.LockStateTracker
 import com.android.BioKey.core.security.OwnerPassphrase
 import com.android.BioKey.core.security.SecurityEngine
@@ -174,6 +175,58 @@ class UnlockProofWiringTest {
             armedWith = null
             prompt = null
         }
+    }
+
+    @Test
+    fun whereBothAreAskedForAMatchThatNeverProvesStillGoesOnToThePassphrase() {
+        assertTrue(OwnerPassphrase.set(context, "lantern tide 9".toCharArray()))
+        val vault = SecurityVault.getInstance(context)
+        val profile = vault.createProfile("Private", "shield")
+        vault.addAppsToProfile(profile.id, listOf("com.example.notes"))
+        vault.setProfileAuthPolicy(profile.id, ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE)
+        hardwareDoesNotSign()
+        val first = unlockPrompt()
+        androidReportsAMatch()
+        assertFalse(first.opened)
+        val second = unlockPrompt()
+        androidReportsAMatch()
+        assertTrue("on to the passphrase, which the lock screen asks for next", second.opened)
+    }
+
+    @Test
+    fun aProfileThatRefusesTheScreenLockMakesBioKeyRefuseIt() {
+        val vault = SecurityVault.getInstance(context)
+        val profile = vault.createProfile("Private", "shield")
+        vault.setProfileAuthPolicy(profile.id, ProfileAuthPolicy.BIOMETRIC_ONLY)
+        assertFalse("no apps in it: nothing to protect", SecurityEngine.biometricOnlyRequestedFor(context, context.packageName))
+        vault.addAppsToProfile(profile.id, listOf("com.example.notes"))
+        assertTrue(SecurityEngine.biometricOnlyRequestedFor(context, context.packageName))
+        assertFalse("other apps still follow Settings", SecurityEngine.biometricOnlyRequestedFor(context, "com.example.other"))
+        vault.setProfileAuthPolicy(profile.id, ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL)
+        assertFalse(SecurityEngine.biometricOnlyRequestedFor(context, context.packageName))
+    }
+
+    @Test
+    fun whereBothAreAskedForThePromptRunsEvenWithNoProofToAskFor() {
+        // The passphrase alone doesn't open it, so sent straight there the owner had no way in.
+        assertTrue(OwnerPassphrase.set(context, "lantern tide 9".toCharArray()))
+        val vault = SecurityVault.getInstance(context)
+        val profile = vault.createProfile("Private", "shield")
+        vault.addAppsToProfile(profile.id, listOf("com.example.notes"))
+        UnlockProof.armer = { null }
+        fun ask() {
+            prompt = null
+            var error: Int? = null
+            engine.showBiometricPrompt(activity, "Notes", "com.example.notes", onSuccess = {}, onError = { code, _ -> error = code }, passphraseEntry = true)
+            if (prompt == null) assertEquals(SecurityEngine.ERROR_USE_PASSPHRASE, error)
+        }
+        vault.setProfileAuthPolicy(profile.id, ProfileAuthPolicy.BIOMETRIC_AND_PASSPHRASE)
+        ask()
+        assertNotNull("the face or fingerprint is asked for, then the passphrase", prompt)
+        engine.resetAuthenticatingState()
+        vault.setProfileAuthPolicy(profile.id, ProfileAuthPolicy.BIOMETRIC_ONLY)
+        ask()
+        assertNull("the passphrase stands in for an unproved match", prompt)
     }
 
     @Test

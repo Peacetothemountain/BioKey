@@ -212,7 +212,8 @@ internal fun HomeDialogs(
                     BioKeyMessages.show(res.getString(R.string.handoff_ended), Icons.Rounded.LockOpen)
                 } else {
                     HandoffMode.enter(context, allowedPackage = null, allowedLabel = null)
-                    BioKeyMessages.show(res.getString(R.string.handoff_started), Icons.Rounded.PhonelinkLock)
+                    // BioKey is locked by it too, so said over its lock, as "Re-lock now" is.
+                    android.widget.Toast.makeText(context.applicationContext, R.string.handoff_started, android.widget.Toast.LENGTH_SHORT).show()
                 }
             },
             onDismiss = { overlays.showProtectionSheet = false }
@@ -448,11 +449,16 @@ internal fun HomeDialogs(
                     null -> if (vault.isBiometricOnly()) 2 else 1
                     ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> 1
                 }
-                if (rank(policy) < rank(currentProfile.authPolicy)) {
-                    ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.PROFILE_AUTH_WEAKENED, currentProfile.name)
-                }
-                vault.setProfileAuthPolicy(currentProfile.id, policy)
                 overlays.showProfileAuth = false
+                if (rank(policy) < rank(currentProfile.authPolicy)) {
+                    // As switching "Face or fingerprint only" off in Settings does: a face or fingerprint first.
+                    confirmOwner(activity, res.getString(R.string.profile_auth_confirm_weaker)) {
+                        ProtectionGaps.recordIfScreenLock(context, ProtectionGaps.Change.PROFILE_AUTH_WEAKENED, currentProfile.name)
+                        vault.setProfileAuthPolicy(currentProfile.id, policy)
+                    }
+                } else {
+                    vault.setProfileAuthPolicy(currentProfile.id, policy)
+                }
             },
             onDismiss = { overlays.showProfileAuth = false }
         )

@@ -2,6 +2,30 @@
 
 BioKey’s releases, newest first. The version is the `versionName` in `app/build.gradle.kts`.
 
+## 2.1.1 (27 December 2026)
+
+Version code 27. Security fixes, mostly for what 2.1.0 added.
+
+- **A profile’s own unlock rule holds after Android’s App lock too.** An app also locked by Android opened in BioKey with
+  no second check, even in a profile that asks for a face or fingerprint only, or for the passphrase as well: Android’s
+  prompt takes the PIN. BioKey now asks again there, as it already did with the rule set in Settings.
+- **Changing the phone’s time no longer opens apps in a scheduled profile.** Schedules go by the network’s time. A time
+  zone set by hand counts beside the old one until BioKey is next opened, and wherever two readings disagree the apps stay
+  locked. Automatic time zones count at once.
+- **Hand-off mode locks BioKey itself, and lasts until the phone restarts.** Started from inside BioKey, it left BioKey open,
+  for anyone to end it. It also ended without a word if BioKey’s process did (an update, a crash).
+- **Compatibility mode looks as often as before on the home screen.** 2.1.0 let it slow from 150 to 500 ms there, which
+  could show a locked app for that much longer as it opened.
+- **Two-factor profiles can always be opened by their owner.** With the phone’s secure hardware failing, the prompt was
+  skipped for the passphrase, which alone isn’t enough there, leaving no way in.
+- **A profile that refuses your PIN makes BioKey refuse it too.** Before, someone who knew the PIN could open BioKey with
+  it and take the profile’s rule or locks off. Lowering a profile’s unlock requirement now asks for a face or fingerprint
+  first. With neither usable, BioKey takes your passphrase, or your screen lock if you haven’t set one.
+- **A passing fault in the phone’s secure hardware no longer costs you your schedules.** Signing the saved settings is
+  tried again. If they still fail their check, schedules are kept, but unlock nothing until you review Security activity.
+- **Android’s App lock prompt is harder to imitate.** Once Android’s own cover has gone, a new prompt no longer counts as
+  its prompt, so another app can’t use one to have BioKey skip its check.
+
 ## 2.1.0 (20 December 2026)
 
 Version code 26. Per-profile security controls, hand-off lockdown mode, discreet lock covers, hardware-verified vault integrity, Material You home widget, and workflow polish — with zero new permissions and 100% offline operation.

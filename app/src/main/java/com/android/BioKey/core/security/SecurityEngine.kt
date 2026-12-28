@@ -143,16 +143,17 @@ class SecurityEngine private constructor() {
          * the owner would be locked out of their own apps.
          */
         fun biometricOnly(context: Context): Boolean =
-            SecurityVault.getInstance(context).isBiometricOnly() && hasStrongBiometric(context)
+            SecurityVault.getInstance(context).refusesScreenLockForItself() && hasStrongBiometric(context)
 
         /**
          * Whether [packageName] asks for a strong face or fingerprint only (never the screen lock),
          * honoring any per-profile [com.android.BioKey.core.data.ProfileAuthPolicy] override first.
-         * BioKey itself (and self-protection) always follows the global setting.
+         * BioKey itself (and self-protection) follows the strictest of Settings and the profiles
+         * ([SecurityVault.refusesScreenLockForItself]).
          */
         fun biometricOnlyRequestedFor(context: Context, packageName: String?): Boolean {
             val vault = SecurityVault.getInstance(context)
-            if (packageName.isNullOrBlank() || packageName == context.packageName) return vault.isBiometricOnly()
+            if (packageName.isNullOrBlank() || packageName == context.packageName) return vault.refusesScreenLockForItself()
             return when (vault.getAuthPolicy(packageName)) {
                 com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_OR_CREDENTIAL -> false
                 com.android.BioKey.core.data.ProfileAuthPolicy.BIOMETRIC_ONLY,
@@ -446,7 +447,9 @@ class SecurityEngine private constructor() {
         val proof = UnlockProof.arm(app)
         // Where the passphrase stands in, nothing opens on Android's word alone: with no proof to
         // ask the phone's hardware for (its key can't be made or used), the passphrase is asked for.
-        if (proof == null && passphrase) {
+        // Not where both are asked for: the passphrase comes after the match there anyway, and alone
+        // it wouldn't do, so sent straight to it the owner would be left with no way in.
+        if (proof == null && passphrase && !twoFactor) {
             active = null
             UnlockProof.saidInstead(app)
             onError(ERROR_USE_PASSPHRASE, "")
@@ -455,7 +458,9 @@ class SecurityEngine private constructor() {
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 // A match with nothing from the phone's hardware behind it opens nothing.
-                if (!UnlockProof.confirmed(app, proof)) {
+                // Except, after it has failed more than once running, where the passphrase is still to
+                // be asked for: the owner's only way in there, and it opens nothing without it.
+                if (!UnlockProof.confirmed(app, proof) && !(twoFactor && UnlockProof.keepsFailing)) {
                     if (active !== attempt) return
                     active = null
                     onError(ERROR_UNPROVEN, activity.getString(R.string.prompt_unproven))

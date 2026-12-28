@@ -130,7 +130,7 @@ A second way into your locked apps and BioKey, for when **Face or fingerprint on
 
 - **Set it** in BioKey’s settings: turn on **Face or fingerprint only**, then use the **Passphrase** row under it. At least 8 characters, different from your screen lock.
 - **Use it** with **Use passphrase** on the unlock prompt or lock screen. If no face or fingerprint can be used at all, BioKey asks for it straight away.
-- **Only with Face or fingerprint only on.** Otherwise your screen lock works as usual.
+- **Only with Face or fingerprint only on,** in Settings or for a profile. Otherwise your screen lock works as usual.
 - **Never stored.** BioKey keeps only a check value made from it, on your phone, never in a backup. See the [privacy policy]({{ '/privacy/#your-passphrase' | relative_url }}).
 
 </div>

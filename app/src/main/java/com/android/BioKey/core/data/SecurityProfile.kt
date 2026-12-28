@@ -17,6 +17,9 @@ enum class ProfileAuthPolicy {
     /** Requires both strong biometrics and BioKey's passphrase (when a passphrase is set). */
     BIOMETRIC_AND_PASSPHRASE;
 
+    /** The screen lock doesn't open its apps, whatever Settings says. */
+    val refusesScreenLock: Boolean get() = this != BIOMETRIC_OR_CREDENTIAL
+
     companion object {
         fun fromName(name: String?): ProfileAuthPolicy? = entries.find { it.name == name }
     }

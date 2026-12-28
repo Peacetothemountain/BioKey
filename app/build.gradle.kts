@@ -35,8 +35,8 @@ android {
         applicationId = "com.nbdesigns.biokey"
         minSdk = 31
         targetSdk = 37
-        versionCode = 26
-        versionName = "2.1.0"
+        versionCode = 27
+        versionName = "2.1.1"
     }
 
     // BioKey ships English strings only; strip 85+ unused AndroidX locale tables from resources.arsc.

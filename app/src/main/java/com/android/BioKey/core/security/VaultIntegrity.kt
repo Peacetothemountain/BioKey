@@ -22,6 +22,8 @@ object VaultIntegrity {
 
     private const val KEY_ALIAS = "biokey_vault_integrity_hmac"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val SIGN_TRIES = 3
+    private const val SIGN_RETRY_MS = 100L
 
     enum class Verification {
         VALID,
@@ -34,11 +36,10 @@ object VaultIntegrity {
     @VisibleForTesting
     internal var hmac: (payload: ByteArray, createIfMissing: Boolean) -> ByteArray? = ::keystoreHmac
 
-    private val realHmac = hmac
 
     @VisibleForTesting
     internal fun restoreHooksForTests() {
-        hmac = realHmac
+        hmac = ::keystoreHmac
     }
 
     /** Builds a deterministic UTF-8 payload covering every security-sensitive vault setting. */
@@ -51,7 +52,8 @@ object VaultIntegrity {
         selfProtection: Boolean,
         autoSort: Boolean,
         keyguardCamera: Boolean,
-        discreetCover: Boolean
+        discreetCover: Boolean,
+        schedulesHeld: Boolean = false
     ): ByteArray = buildString {
         append("v4|")
         append(selected.sorted().joinToString(","))
@@ -63,11 +65,25 @@ object VaultIntegrity {
         append('|').append(autoSort)
         append('|').append(keyguardCamera)
         append('|').append(discreetCover)
+        // Only when held, so what earlier versions signed still verifies.
+        if (schedulesHeld) append("|held")
     }.toByteArray(Charsets.UTF_8)
 
-    /** Signs [payload] and returns Base64 MAC, or null if Keystore cannot be reached. */
-    fun sign(payload: ByteArray): String? =
-        runCatching { hmac(payload, true) }.getOrNull()?.let { Base64.getEncoder().encodeToString(it) }
+    /** Whether the phone has a Keystore at all (the JVM tests run on doesn't). */
+    @VisibleForTesting
+    internal var keystoreExists: () -> Boolean = { java.security.Security.getProvider(ANDROID_KEYSTORE) != null }
+
+    /**
+     * Signs [payload] and returns Base64 MAC, or null if the Keystore can't be reached. It can fail
+     * for a moment (busy, restarting), so it is asked a few times. Never on the main thread.
+     */
+    fun sign(payload: ByteArray): String? {
+        repeat(SIGN_TRIES) { attempt ->
+            runCatching { hmac(payload, true) }.getOrNull()?.let { return Base64.getEncoder().encodeToString(it) }
+            if (attempt < SIGN_TRIES - 1 && keystoreExists()) Thread.sleep(SIGN_RETRY_MS)
+        }
+        return null
+    }
 
     /**
      * Verifies [storedMac] against [payload]. A missing MAC on a v4 vault when a Keystore key

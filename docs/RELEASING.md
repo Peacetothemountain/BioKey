@@ -8,7 +8,7 @@ For whoever publishes BioKey to Google Play. Users don’t need any of this.
 |---|---|
 | App ID on Play (`applicationId`) | `com.nbdesigns.biokey`. It can never change after the first upload. |
 | Kotlin package (`namespace`) | `com.android.BioKey`. Internal only; it isn’t the installed ID. |
-| Version | `versionCode` and `versionName` in `app/build.gradle.kts`. Every upload to Play needs a higher `versionCode`. Now 2.0.4, version code 25. Codes 7 to 21 were never released (21 was 2.0.0, built and installed for testing only). |
+| Version | `versionCode` and `versionName` in `app/build.gradle.kts`. Every upload to Play needs a higher `versionCode`. Now 2.1.1, version code 27. Codes 7 to 21 were never released (21 was 2.0.0, built and installed for testing only). |
 | SDK | minSdk 31 (Android 12), targetSdk 37, compileSdk 37.2 |
 | Developer | NB Designs, support.nbdesigns@gmail.com |
 | Privacy policy | https://peacetothemountain.github.io/BioKey/privacy/ |
@@ -48,7 +48,7 @@ Done once, and checked again whenever the app’s behaviour changes:
 
 - **Privacy policy:** https://peacetothemountain.github.io/BioKey/privacy/ (needs GitHub Pages, below).
 - **Accessibility API declaration:** BioKey uses the Accessibility API and isn’t an accessibility tool (`isAccessibilityTool="false"`). The Play build has no self-protection (Play doesn’t allow blocking disable or uninstall outside parental-control and enterprise apps): never upload a build made with `-Pbiokey.selfProtection=true`, whose version name ends in `-selfprotection`. Describe the core feature (locking chosen apps until the owner confirms it’s them), and say up front that the owner may choose to lock Android Settings like any app (BioKey suggests it with “Face or fingerprint only”), which also puts BioKey’s own switch behind their face or fingerprint; BioKey never blocks those screens itself, a dead sensor falls back to the screen lock (or to the owner’s passphrase, if they set one), and the disclosure says so. Attach a short screen recording showing the in-app disclosure, **Agree**, turning on the service, a locked app being covered and unlocked, and the “Lock Android Settings too” suggestion.
-- **2.0.4, before uploading it and again before sending it for review.** Check each of these against the app’s current strings and screenshots, not an earlier copy, and change whatever no longer matches:
+- **2.1.1, before uploading it and again before sending it for review.** Check each of these against the app’s current strings and screenshots, not an earlier copy, and change whatever no longer matches:
   - The accessibility service is called “BioKey” (earlier 1.x releases called it “BioKey App Lock Service”). Keep everything in the Play Console that names it aligned: the Accessibility API declaration’s text and the store listing.
   - Check `accessibility_service_description` and `accessibility_service_summary` in `app/src/main/res/values/strings.xml`, and every `disclosure_*` string in `app/src/main/res/values/strings_disclosure.xml`, against the Accessibility API declaration and Data safety answers; re-record the declaration video if any wording or screen changed.
   - Refresh store screenshots and `docs/assets/screen-*.png` when the Material 3 Expressive UI or key setting labels change (for example, “Re-sort built-in profiles” and the direct “Android App lock” shortcut in Settings and per-app options).
@@ -90,5 +90,5 @@ This file (`docs/RELEASING.md`) is excluded in `docs/_config.yml`, so it isn’t
 
 ## After the release
 
-1. Tag the commit that was uploaded: `git tag -a v2.0.4 -m "BioKey 2.0.4"`, then push the tag.
+1. Tag the commit that was uploaded: `git tag -a v2.1.1 -m "BioKey 2.1.1"`, then push the tag.
 2. Create a GitHub release from the tag with the `CHANGELOG.md` entry. Attach `mapping.txt` only if you’re happy for it to be public; otherwise keep it privately.

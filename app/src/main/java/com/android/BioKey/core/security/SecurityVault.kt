@@ -24,6 +24,8 @@ import java.util.concurrent.Future
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -143,13 +145,14 @@ class SecurityVault private constructor(private val context: Context) {
         private const val KEY_CHANGED_SINCE_BACKUP = "changed_since_backup"
         /** Hardware Keystore HMAC-SHA256 tag over canonical vault fields (model version 4+). */
         private const val KEY_INTEGRITY_MAC = "vault_integrity_mac"
+        /** [schedulesHeld]. */
+        private const val KEY_SCHEDULES_HELD = "schedules_held"
+        /** Settings saved while the Keystore couldn't sign are saved again this long after, at most this many times running. */
+        private const val RESIGN_AFTER_MS = 30_000L
+        private const val MAX_RESIGNS = 10
         /** 2: profile membership no longer implies locked; 3: presets follow Settings; 4: HMAC integrity + per-profile auth/schedules. */
         private const val KEY_MODEL_VERSION = "lock_model_version"
         private const val MODEL_VERSION = 4
-
-        /** Wall clock used for schedule evaluation; replaceable in tests. */
-        @VisibleForTesting
-        internal var scheduleClock: () -> Long = System::currentTimeMillis
 
         /**
          * Every profile id starts with this (the presets, [createProfile]). Anything else in stored
@@ -186,7 +189,7 @@ class SecurityVault private constructor(private val context: Context) {
             // Its writes still queued would otherwise land in the next test's storage.
             INSTANCE?.awaitPendingWrites()
             INSTANCE = null
-            scheduleClock = System::currentTimeMillis
+            ScheduleTime.resetForTests()
             VaultIntegrity.restoreHooksForTests()
         }
     }
@@ -280,11 +283,12 @@ class SecurityVault private constructor(private val context: Context) {
     @Volatile private var profileAuthPolicies: Map<String, ProfileAuthPolicy> = emptyMap()
     /** Fast check to skip Calendar evaluation when no enabled profile has an active schedule. */
     @Volatile private var hasScheduledProfiles = false
-    /** Earliest next schedule transition (wall clock) across enabled profiles, or Long.MAX_VALUE. */
-    @Volatile private var nextScheduleBoundaryMs = Long.MAX_VALUE
+    /** Earliest next schedule transition across enabled profiles, on the clock since boot, or Long.MAX_VALUE. */
+    @Volatile private var nextScheduleChangeAt = Long.MAX_VALUE
     @Volatile private var refreshingSchedules = false
 
     init {
+        ScheduleTime.load(context)
         load()
         LockStateTracker.timeoutModeOf = ::getTimeoutMode
         listeners.forEach {
@@ -313,7 +317,25 @@ class SecurityVault private constructor(private val context: Context) {
         if (!hasScheduledProfiles) return packageName in _lockedAppsFlow.value
         if (packageName !in _selectedAppsFlow.value) return false
         val profile = profileOf(packageName) ?: return true
-        return profile.isEffectivelyEnabled(scheduleClock())
+        return isProfileActive(profile)
+    }
+
+    /** Whether [profile] locks its apps now: on, and within its schedule unless schedules are held ([acceptSchedules]). */
+    fun isProfileActive(profile: SecurityProfile): Boolean =
+        profile.enabled && (schedulesHeld || ScheduleTime.isActive(profile))
+
+    /** The saved settings failed their integrity check: schedules are kept but unlock nothing until the owner has looked. */
+    @Volatile private var schedulesHeld = false
+
+    /** The owner reviewed what happened (or set a schedule anew): schedules count again. */
+    fun acceptSchedules() {
+        synchronized(lock) {
+            if (!schedulesHeld) return
+            schedulesHeld = false
+            val _ = persist(markChangedSinceBackup = false)
+        }
+        DiagnosticLog.log("Profile schedules count again: the failed integrity check was reviewed")
+        refreshSchedules()
     }
 
     fun getLockedPackages(): Set<String> {
@@ -322,7 +344,7 @@ class SecurityVault private constructor(private val context: Context) {
     }
 
     private fun syncScheduleBoundaryIfPassed() {
-        if (hasScheduledProfiles && !refreshingSchedules && scheduleClock() >= nextScheduleBoundaryMs) {
+        if (hasScheduledProfiles && !refreshingSchedules && TrustedClock.elapsed() >= nextScheduleChangeAt) {
             refreshSchedules()
         }
     }
@@ -338,6 +360,13 @@ class SecurityVault private constructor(private val context: Context) {
 
 
     fun isBiometricOnly(): Boolean = _biometricOnlyFlow.value
+
+    /**
+     * Whether BioKey itself refuses the screen lock: in Settings, or because a profile with apps
+     * in it does. Opened with the PIN, BioKey would let that profile's rule or locks be taken off.
+     */
+    fun refusesScreenLockForItself(): Boolean =
+        isBiometricOnly() || _profilesFlow.value.any { it.packages.isNotEmpty() && it.authPolicy?.refusesScreenLock == true }
 
     fun setBiometricOnly(enabled: Boolean) = setPreference { _biometricOnlyFlow.value = enabled }
     fun isAccessibilitySelfProtectionEnabled(): Boolean = _accessibilitySelfProtectionFlow.value
@@ -388,8 +417,19 @@ class SecurityVault private constructor(private val context: Context) {
     /** Synchronizes the next profile-schedule boundary alarm off the main thread in serialized order. */
     private fun scheduleAlarmSync() {
         io.execute {
-            ProfileScheduleController.sync(context, _profilesFlow.value, scheduleClock())
+            ProfileScheduleController.sync(context, ScheduleTime.untilNextChange(_profilesFlow.value))
         }
+    }
+
+    /** The phone's clock or time zone changed ([ScheduleTime]). */
+    fun onTimeChanged() {
+        ScheduleTime.onZoneChanged(context)
+        refreshSchedules()
+    }
+
+    /** The owner opened BioKey: a time zone set by hand is theirs, and schedules go by it alone. */
+    fun onOwnerPresent() {
+        if (ScheduleTime.settle(context)) refreshSchedules()
     }
 
     // ---------------------------------------------------------------------------------------
@@ -537,6 +577,7 @@ class SecurityVault private constructor(private val context: Context) {
     /** Sets or clears an offline schedule on a profile. */
     fun setProfileSchedule(profileId: String, schedule: ProfileSchedule?) {
         mutate { _, profiles -> profiles.update(profileId) { it.copy(schedule = schedule) } }
+        acceptSchedules()
     }
 
     /** A deleted profile, where it was in the list, and which of its apps were switched on: what an undo needs. */
@@ -657,7 +698,6 @@ class SecurityVault private constructor(private val context: Context) {
         existingSelected: Set<String>,
         incoming: List<SecurityProfile>
     ): List<SecurityProfile> {
-        val now = scheduleClock()
         val existingAssigned = existing.flatMapTo(HashSet()) { it.packages }
         val standaloneSelected = existingSelected - existingAssigned
         val claimed = HashSet<String>(existingAssigned)
@@ -666,7 +706,7 @@ class SecurityVault private constructor(private val context: Context) {
             val idx = merged.indexOfFirst { it.id == inc.id || it.name.equals(inc.name, ignoreCase = true) }
             if (idx >= 0) {
                 val cur = merged[idx]
-                val effective = cur.isEffectivelyEnabled(now)
+                val effective = isProfileActive(cur)
                 val toAdd = inc.packages.filterTo(HashSet()) { pkg ->
                     pkg !in claimed && (effective || pkg !in standaloneSelected)
                 }
@@ -678,7 +718,7 @@ class SecurityVault private constructor(private val context: Context) {
                     schedule = cur.schedule ?: inc.schedule
                 )
             } else if (merged.size < MAX_PROFILES) {
-                val effective = inc.isEffectivelyEnabled(now)
+                val effective = isProfileActive(inc)
                 val toAdd = inc.packages.filterTo(HashSet()) { pkg ->
                     pkg !in claimed && (effective || pkg !in standaloneSelected)
                 }
@@ -741,6 +781,7 @@ class SecurityVault private constructor(private val context: Context) {
                 sel += selected
                 profs.clear()
                 profs += incomingProfiles
+                schedulesHeld = false
                 autoSortExcluded = excluded
                 _timeoutModeFlow.value = LockTimeoutMode.fromName(state.optString("defaultTimeout"))
                 _biometricOnlyFlow.value = state.optBoolean("biometricOnly", _biometricOnlyFlow.value)
@@ -951,25 +992,16 @@ class SecurityVault private constructor(private val context: Context) {
 
     /** Switched-on apps whose profile, if they have one, is on and within its offline schedule. */
     private fun effectiveLocks(selected: Set<String>, profiles: List<SecurityProfile>): Set<String> {
-        val now = scheduleClock()
-        val off = profiles.filterNot { it.isEffectivelyEnabled(now) }.flatMapTo(HashSet()) { it.packages }
+        val off = profiles.filterNot(::isProfileActive).flatMapTo(HashSet()) { it.packages }
         return selected.filterTo(HashSet()) { it !in off }
     }
 
     private fun rebuildProfileIndexes() {
         val profiles = _profilesFlow.value
-        val now = scheduleClock()
         profileTimeouts = buildMap { for (p in profiles) p.timeoutMode?.let { mode -> for (pkg in p.packages) put(pkg, mode) } }
         profileAuthPolicies = buildMap { for (p in profiles) p.authPolicy?.let { pol -> for (pkg in p.packages) put(pkg, pol) } }
-        hasScheduledProfiles = profiles.any { it.enabled && it.schedule?.enabled == true }
-        nextScheduleBoundaryMs = if (!hasScheduledProfiles) {
-            Long.MAX_VALUE
-        } else {
-            profiles.asSequence()
-                .filter { it.enabled && it.schedule?.enabled == true }
-                .mapNotNull { it.schedule?.nextBoundaryMillis(now) }
-                .minOrNull() ?: Long.MAX_VALUE
-        }
+        hasScheduledProfiles = !schedulesHeld && profiles.any { it.enabled && it.schedule?.enabled == true }
+        nextScheduleChangeAt = (if (hasScheduledProfiles) ScheduleTime.untilNextChange(profiles) else null)?.let { TrustedClock.elapsed() + it } ?: Long.MAX_VALUE
     }
 
     /**
@@ -1045,6 +1077,7 @@ class SecurityVault private constructor(private val context: Context) {
         // vault whose lock_model_version was downgraded or profiles/MAC stripped still has its
         // Keystore key and fails closed as TAMPERED.
         var tampered = false
+        schedulesHeld = prefs.getBoolean(KEY_SCHEDULES_HELD, false)
         if (prefs.all.isNotEmpty()) {
             val payload = VaultIntegrity.canonicalPayload(
                 selected = prefs.getStringSet(KEY_LOCKED, emptySet()).orEmpty(),
@@ -1055,13 +1088,16 @@ class SecurityVault private constructor(private val context: Context) {
                 selfProtection = prefs.getBoolean(KEY_SELF_PROTECTION, false),
                 autoSort = _autoSortProfilesFlow.value,
                 keyguardCamera = _keyguardCameraFlow.value,
-                discreetCover = _discreetCoverFlow.value
+                discreetCover = _discreetCoverFlow.value,
+                schedulesHeld = schedulesHeld
             )
             if (VaultIntegrity.verify(payload, prefs.getString(KEY_INTEGRITY_MAC, null)) == VaultIntegrity.Verification.TAMPERED) {
                 tampered = true
-                // Fail closed across every profile and global setting so tampered disabled profiles,
-                // schedules, or grace periods cannot weaken locks or get silently re-signed.
-                val tightened = clean.map { it.copy(enabled = true, timeoutMode = null, schedule = null) }
+                // Fail closed across every profile and global setting so tampered disabled profiles
+                // or grace periods cannot weaken locks or get silently re-signed. Schedules are the
+                // owner's work and can't be made again from nothing: kept, but held until reviewed.
+                schedulesHeld = clean.any { it.schedule != null }
+                val tightened = clean.map { it.copy(enabled = true, timeoutMode = null) }
                 _profilesFlow.value = tightened
                 _lockedAppsFlow.value = effectiveLocks(selected, tightened)
                 rebuildProfileIndexes()
@@ -1079,6 +1115,12 @@ class SecurityVault private constructor(private val context: Context) {
                     }
                 }
             }
+        }
+
+        // Held already as this process started: what was worked out above took schedules as they are.
+        if (schedulesHeld && !tampered) {
+            _lockedAppsFlow.value = effectiveLocks(selected, clean)
+            rebuildProfileIndexes()
         }
 
         // A timed pause survives a restart only while its time is left (ignored if vault tampered).
@@ -1144,6 +1186,7 @@ class SecurityVault private constructor(private val context: Context) {
         val discreetCover = _discreetCoverFlow.value
         val lastBackupAt = _lastBackupAtFlow.value
         val changedSinceBackup = _changedSinceBackupFlow.value
+        val held = schedulesHeld
         return io.submit {
             val mac = VaultIntegrity.sign(
                 VaultIntegrity.canonicalPayload(
@@ -1155,9 +1198,11 @@ class SecurityVault private constructor(private val context: Context) {
                     selfProtection = selfProtection,
                     autoSort = autoSort,
                     keyguardCamera = keyguardCamera,
-                    discreetCover = discreetCover
+                    discreetCover = discreetCover,
+                    schedulesHeld = held
                 )
             )
+            if (mac != null) resigns = 0 else signAgainLater()
             prefs.edit(commit = true) {
                 putStringSet(KEY_LOCKED, selected)
                 putInt(KEY_MODEL_VERSION, MODEL_VERSION)
@@ -1177,8 +1222,24 @@ class SecurityVault private constructor(private val context: Context) {
                 putBoolean(KEY_DISCREET_COVER, discreetCover)
                 putLong(KEY_LAST_BACKUP_AT, lastBackupAt)
                 putBoolean(KEY_CHANGED_SINCE_BACKUP, changedSinceBackup)
+                putBoolean(KEY_SCHEDULES_HELD, held)
                 if (mac != null) putString(KEY_INTEGRITY_MAC, mac) else remove(KEY_INTEGRITY_MAC)
             }
+        }
+    }
+
+    /** Saves without a signature in a row: [signAgainLater]. The vault's own thread. */
+    private var resigns = 0
+
+    /**
+     * Saved unsigned, the settings would be taken for tampered with as BioKey next starts: saved
+     * again in a while, by when a Keystore that was only busy signs. Not on a phone without one.
+     */
+    private fun signAgainLater() {
+        if (!VaultIntegrity.keystoreExists() || ++resigns > MAX_RESIGNS) return
+        mainScope.launch {
+            delay(RESIGN_AFTER_MS)
+            synchronized(lock) { val _ = persist(markChangedSinceBackup = false) }
         }
     }
 

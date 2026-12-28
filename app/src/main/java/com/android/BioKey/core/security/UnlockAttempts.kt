@@ -419,6 +419,8 @@ object UnlockAttempts {
 
     /** The owner opened Review in BioKey: everything up to now has been seen. */
     fun markSeen(context: Context, upTo: Long = Long.MAX_VALUE) {
+        // What was held for the owner to look at has been looked at.
+        SecurityVault.getInstance(context).acceptSchedules()
         val p = load(context) ?: return
         // Load ProtectionGaps BEFORE acquiring [lock] so lock order is always ProtectionGaps -> UnlockAttempts.
         ProtectionGaps.load(context)

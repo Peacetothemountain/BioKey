@@ -5,9 +5,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.edit
 import com.android.BioKey.R
 import com.android.BioKey.core.FeatureLinks
 import com.android.BioKey.core.bestEffort
@@ -26,12 +28,19 @@ import kotlinx.coroutines.flow.asStateFlow
  * hand-off mode. Starting hand-off mode requires no authentication because it only tightens
  * protection; ending it requires authenticating into BioKey.
  *
- * Kept strictly in RAM: a reboot ends hand-off mode cleanly and returns to normal vault locks.
+ * Lasts until the phone restarts, which asks for the screen lock anyway: kept on disk with the
+ * restart it belongs to, so that BioKey's process ending (an update, a crash, Android wanting the
+ * memory) doesn't quietly end it with a guest holding the phone ([restore]).
  */
 object HandoffMode {
 
     const val CHANNEL_ID = "biokey_handoff"
     private const val NOTIFICATION_ID = 1105
+    private const val PREFS = "biokey_handoff"
+    private const val KEY_BOOT = "boot"
+    private const val KEY_PACKAGE = "package"
+    private const val KEY_LABEL = "label"
+    private const val KEY_STARTED = "started"
     const val ACTION_END_HANDOFF = "com.android.BioKey.action.END_HANDOFF"
 
     data class State(
@@ -49,7 +58,8 @@ object HandoffMode {
 
     /**
      * Enters hand-off mode keeping only [allowedPackage] open (or locking every non-system app
-     * when null). Immediately ends all other unlocked sessions and posts an ongoing notice.
+     * when null). Immediately ends every session and posts an ongoing notice. BioKey's own session
+     * goes too: started from inside BioKey, it would be handed over open, to be ended by anyone.
      */
     fun enter(context: Context, allowedPackage: String? = null, allowedLabel: String? = null) {
         val app = context.applicationContext
@@ -61,7 +71,8 @@ object HandoffMode {
             allowedLabel = cleanLabel,
             startedAt = System.currentTimeMillis()
         )
-        LockStateTracker.lockAll(includeOwnApp = false, reason = "hand-off mode started")
+        save(app, _state.value)
+        LockStateTracker.lockAll(includeOwnApp = true, reason = "hand-off mode started")
         DiagnosticLog.log(
             if (cleanPkg != null) "Hand-off mode started (keeping $cleanPkg open)"
             else "Hand-off mode started (locking all other apps)"
@@ -69,11 +80,44 @@ object HandoffMode {
         postNotification(app, cleanLabel)
     }
 
+    /** BioKey's process has started: hand-off mode goes on if it was on when the last one ended, in this same boot. */
+    fun restore(context: Context) {
+        if (_state.value.active) return
+        val app = context.applicationContext
+        val p = prefs(app)
+        val boot = p.getInt(KEY_BOOT, -1)
+        if (boot < 0) return
+        if (boot != bootCount(app)) {
+            p.edit { clear() }
+            return
+        }
+        _state.value = State(true, p.getString(KEY_PACKAGE, null), p.getString(KEY_LABEL, null), p.getLong(KEY_STARTED, 0L))
+        LockStateTracker.lockAll(includeOwnApp = true, reason = "hand-off mode still on")
+        postNotification(app, _state.value.allowedLabel)
+    }
+
+    /** Not kept where the phone doesn't count its restarts: it could then outlast one. */
+    private fun save(app: Context, state: State) = bestEffort {
+        prefs(app).edit {
+            clear()
+            putInt(KEY_BOOT, bootCount(app))
+            putString(KEY_PACKAGE, state.allowedPackage)
+            putString(KEY_LABEL, state.allowedLabel)
+            putLong(KEY_STARTED, state.startedAt)
+        }
+    }
+
+    private fun bootCount(app: Context): Int =
+        runCatching { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
+
+    private fun prefs(app: Context) = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
     /** Ends hand-off mode (called after the owner authenticates inside BioKey). */
     fun exit(context: Context) {
         if (!_state.value.active) return
         val app = context.applicationContext
         _state.value = State()
+        bestEffort { prefs(app).edit { clear() } }
         LockStateTracker.lockAll(includeOwnApp = false, reason = "hand-off mode ended")
         DiagnosticLog.log("Hand-off mode ended")
         cancelNotification(app)
